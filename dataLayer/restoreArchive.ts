@@ -48,6 +48,7 @@ import {
 	scanRestoreReceipts,
 } from './restorePublication.ts';
 import {
+	assertRestoreTargetNotLmdb,
 	backupDirForDatabase,
 	getDatabaseName,
 	readRestoreRequest,
@@ -466,6 +467,7 @@ export async function resumeArchiveRestoreOffline(databaseName: string) {
 	if (!receipt || !interruptedArchiveRestoreReceipt(receipt)) {
 		throw new ClientError(`Database '${databaseName}' has no interrupted archive restore to resume`, 404);
 	}
+	assertRestoreTargetNotLmdb(databaseDir, databaseName);
 	return publishRestore({
 		route: 'offline',
 		sourceDatabase: receipt.source_database,
