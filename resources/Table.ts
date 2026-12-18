@@ -9169,7 +9169,7 @@ export function makeTable(options): TableResourceClass {
 							storeRecord ? auditRecordToStore : (auditRecordToStore ?? recordUpdate)
 						);
 						if (storeRecord && keepWriterReplica) {
-							(transaction.replicaCommitNotifications ??= new Set()).add(noteReplicaStored);
+							(transaction.postCommitNotifications ??= new Set()).add(noteReplicaStored);
 						}
 						if ((residencyId || write.residencyId) && audit && !isCopyApply && !transaction?.isRetry)
 							write.residencyId = residencyId;
@@ -18582,7 +18582,7 @@ export function makeTable(options): TableResourceClass {
 				})().catch((error) => logger.warn?.('Error releasing replica blobs', id, error))
 			);
 		};
-		if (transaction) (transaction.replicaCommitNotifications ??= new Set()).add(finish);
+		if (transaction) (transaction.postCommitNotifications ??= new Set()).add(finish);
 		else finish();
 		return new Set([...retained, ...candidates]);
 	}
