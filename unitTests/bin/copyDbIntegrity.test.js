@@ -13,7 +13,6 @@ const { AUDIT_STORE_NAME } = require('#src/utility/lmdb/terms');
 const { createBlob, getBlobPathsForDatabaseName } = require('#src/resources/blob');
 const { get: envGet } = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
-const { closeHistoryStore, resetHistoryForTests } = require('#src/resources/analytics/history');
 
 /**
  * Regressions for harper#2048 — `copy-db`/`compactOnStart` produced a silently degraded copy and
@@ -38,6 +37,7 @@ describe('copy-db integrity (harper#2048)', () => {
 	let root_path_before;
 	let base_path_before;
 	let audit_retention_before;
+	let history_before;
 	let blob_root;
 	let ShortAttributes;
 	let Wide;
@@ -73,8 +73,9 @@ describe('copy-db integrity (harper#2048)', () => {
 		// fixture's blob files land in the shared unit-test root and this suite depends on run order
 		base_path_before = env_mgr.getHdbBasePath();
 		audit_retention_before = audit_store.auditRetention;
-		// the analytics history store opens lazily under the storage path, which this file moves and removes
-		await closeHistoryStore();
+		history_before = env_mgr.get(CONFIG_PARAMS.ANALYTICS_HISTORY);
+		// its store would open under the storage path this file moves and removes
+		env_mgr.setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, false);
 		await fs.remove(storage_path);
 		env_mgr.setProperty('storage_path', storage_path);
 		env_mgr.setProperty('rootPath', storage_path);
@@ -142,12 +143,15 @@ describe('copy-db integrity (harper#2048)', () => {
 
 	after(async () => {
 		audit_store.setAuditRetention(audit_retention_before);
-		await fs.remove(storage_path);
-		env_mgr.setProperty('storage_path', storage_path_before);
-		env_mgr.setProperty('rootPath', root_path_before);
-		env_mgr.setHdbBasePath(base_path_before);
-		resetDatabases();
-		resetHistoryForTests();
+		try {
+			await fs.remove(storage_path);
+		} finally {
+			env_mgr.setProperty('storage_path', storage_path_before);
+			env_mgr.setProperty('rootPath', root_path_before);
+			env_mgr.setHdbBasePath(base_path_before);
+			env_mgr.setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, history_before);
+			resetDatabases();
+		}
 	});
 
 	/**

@@ -9,7 +9,6 @@ const config_utils = require('#src/config/configUtils');
 const copyDB = require('#src/bin/copyDb');
 const { get: envGet } = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
-const { closeHistoryStore, resetHistoryForTests } = require('#src/resources/analytics/history');
 
 describe('Test database copy and compact', () => {
 	const sandbox = sinon.createSandbox();
@@ -25,8 +24,6 @@ describe('Test database copy and compact', () => {
 	// alone (unset under mocha) skipped this whole suite in every run.
 	if ((process.env.HARPER_STORAGE_ENGINE || envGet(CONFIG_PARAMS.STORAGE_ENGINE)) !== 'lmdb') return;
 	before(async function () {
-		// the analytics history store opens lazily under the storage path, which this file moves and removes
-		await closeHistoryStore();
 		console_error_spy = sandbox.spy(console, 'error');
 		sandbox.spy(console, 'log');
 		update_config_stub = sandbox.stub(config_utils, 'updateConfigValue');
@@ -37,7 +34,10 @@ describe('Test database copy and compact', () => {
 			databases: env_mgr.get(CONFIG_PARAMS.DATABASES),
 			compact: env_mgr.get(CONFIG_PARAMS.STORAGE_COMPACTONSTART),
 			keepBackup: env_mgr.get(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP),
+			history: env_mgr.get(CONFIG_PARAMS.ANALYTICS_HISTORY),
 		};
+		// its store would open under the storage path this file moves and removes
+		env_mgr.setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, false);
 		storage_path = path.join(previous_config.root, 'copyTest');
 		test_db_path = path.join(storage_path, 'copy-test.mdb');
 		test_db_backup_path = path.join(previous_config.root, 'copy-test.mdb');
@@ -100,12 +100,12 @@ describe('Test database copy and compact', () => {
 		} finally {
 			env_mgr.setProperty(CONFIG_PARAMS.STORAGE_PATH, previous_config.storage);
 			env_mgr.setProperty(CONFIG_PARAMS.ROOTPATH, previous_config.root);
+			env_mgr.setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, previous_config.history);
 			env_mgr.setProperty(CONFIG_PARAMS.DATABASES, previous_config.databases);
 			env_mgr.setHdbBasePath(previous_config.base);
 			env_mgr.setProperty(CONFIG_PARAMS.STORAGE_COMPACTONSTART, previous_config.compact);
 			env_mgr.setProperty(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP, previous_config.keepBackup);
 			resetDatabases();
-			resetHistoryForTests();
 		}
 	});
 

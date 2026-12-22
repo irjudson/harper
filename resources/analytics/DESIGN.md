@@ -42,7 +42,7 @@ the rules that make the in-memory path produce the same rows, and keep it bounde
   deferred last entry, whose period's sink is the store, and flushes and closes it (`drainHistoryForExit`). No cycle,
   listener, rollup or purge runs once exit began; the next process rolls the cut period up with its own windows of
   it, since `rollup` folds a bucket only once period work passes its end. A table-sink period cut by a stop is lost.
-  A kill loses the open window and those no cycle appended yet, about W and a report interval: an append is a log
+  A kill loses the open window and those no cycle appended yet, about W and a report interval while cycles keep up: an append is a log
   write that survives the process. The exit flush's reports reach the arrival listeners; a first report at exit
   starts no scheduler. With `aggregatePeriod: 0` no cycle runs, so nothing is folded.
 - **The table stays declared.** `hdb_raw_analytics` remains in `json/systemSchema.json` and

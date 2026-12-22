@@ -614,6 +614,42 @@ describe('analytics history store', function () {
 		assert.deepStrictEqual(foldedRows(store, 1, 'm'), [[8000, 2]]);
 	});
 
+	it('appends no bucket once a shutdown has begun, though its fold was complete', async () => {
+		const store = openStore();
+		await writeCycles(store, 9000);
+		const { newestKey } = store;
+		let asked = 0;
+		// the second look at the newest bucket is the append's
+		store.newestKey = function (tier) {
+			if (tier === 1 && ++asked === 2) this.stopping = true;
+			return newestKey.call(this, tier);
+		};
+		await store.rollup(0);
+		delete store.newestKey;
+		assert.strictEqual(asked, 2);
+		assert.strictEqual(store.newestKey(1), undefined);
+		store.stopping = false;
+		await store.rollup(0);
+		assert.deepStrictEqual(foldedRows(store, 1, 'm'), [[8000, 2]]);
+	});
+
+	it('leaves a row its histogram when another row of the cycle has the same labels', async () => {
+		const store = openStore();
+		const row = { metric: 'm', path: 'p', count: 2 };
+		const histogram = histogramOf([1, 2]);
+		const before = shapeOf(histogram);
+		await store.writeCycle({
+			min: 10000,
+			rows: [
+				{ row, histogram },
+				{ row: { ...row, count: 1 }, histogram: histogramOf([3]) },
+			],
+		});
+		assert.deepStrictEqual(shapeOf(histogram), before);
+		const [entry] = entriesOf(store, 0, 'm');
+		assert.deepStrictEqual(shapeOf(entry.blocks.get('m').states[0].histogram), shapeOf(histogramOf([1, 2, 3])));
+	});
+
 	it('keeps the coarser tiers readable when it opens with nothing left in tier 1', async () => {
 		const coarse = (metric) => [
 			metric,

@@ -45,6 +45,8 @@ const ROLE_REFUSAL = /restricted to super_user roles|not authorized due to role 
 const OPTIONS = {
 	config: {
 		threads: { count: 2 },
+		// its store opens on its own schedule, between two directory listings
+		analytics: { history: false },
 		authentication: { authorizeLocal: false },
 		// an explicit allow puts the backup tools on the MCP surface; without it every call is an unknown tool
 		mcp: { operations: { mountPath: '/mcp', allow: [...BACKUP_OPERATIONS, 'get_configuration'] } },
@@ -243,8 +245,7 @@ suite('backup operations are super_user only for real roles', { skip: skipSuite 
 				for (const record of readdirSync(join(root, entry.name))) {
 					if (/\.(intent|intent-tmp|restoring|dropping|tmp)$/.test(record)) restoreRecords.push(record);
 				}
-				// the analytics history store, which opens on its own schedule
-			} else if (entry.name !== '`analytics`') databases.push(entry.name);
+			} else databases.push(entry.name);
 		}
 		return { databases: databases.sort(), restoreRecords: restoreRecords.sort() };
 	}

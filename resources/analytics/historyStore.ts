@@ -20,6 +20,7 @@ import {
 	encodeBlock,
 	foldState,
 	addWindow,
+	cloneState,
 	mergeSeries,
 	newState,
 	periodRowState,
@@ -45,12 +46,14 @@ export interface Tier {
 }
 
 interface TierOptions {
-	// the aggregation period, which is the period tier's bucket length
+	// the aggregation period
 	periodMs?: number;
-	// the finest window; equal to the period, there is no finest tier and the period tier is tier 0
+	// equal to the period, there is no finest tier and the period tier is tier 0
 	finestMs?: number;
 	finestRetention?: unknown;
 }
+
+const tierName = (number: number, periodMs: number) => `tier-${number}-${periodMs}`;
 
 /**
  * The store's tiers: the finest (when finer than the aggregation period), tier 1 (one entry per aggregation period,
@@ -58,8 +61,6 @@ interface TierOptions {
  * `finest-<ms>` outside that numbering), so changing either starts that tier empty: a tier's entries are read and
  * rolled up by the length it has now, and kept by its own retention, never by another tier's.
  */
-const tierName = (number: number, periodMs: number) => `tier-${number}-${periodMs}`;
-
 export function tiersFrom(
 	config: unknown,
 	{ periodMs = 60000, finestMs = 5000, finestRetention }: TierOptions = {}
@@ -449,7 +450,8 @@ export class HistoryStore {
 				? stateFromRow(row, histogram, cycleRow.flags, cycleRow.weights)
 				: stateFromRow(row, histogram);
 			const existing = forMetric.series.get(key);
-			if (existing) addWindow(existing.state, state);
+			// a copy: the row's histogram is the listeners' fold's too
+			if (existing) existing.state = addWindow(cloneState(existing.state), state);
 			else forMetric.series.set(key, { labels, state });
 			const pause = budget.pause();
 			if (pause) await pause;
@@ -615,6 +617,8 @@ export class HistoryStore {
 				await this.db.syncWal();
 				this.#syncOwed = false;
 			}
+			// the next start folds the bucket again
+			if (tierIndex > 0 && this.stopping) return key;
 			this.#applyStaged(staged);
 			await this.db.transaction(async (transaction: any, attempt: number) => {
 				if (attempt > 1 && transaction.logWritten?.()) return;
@@ -808,6 +812,11 @@ export class HistoryStore {
 	async flushForExit(): Promise<void> {
 		await this.db.flush();
 		await this.#sealCutover();
+	}
+
+	/** Once in a store's life, before its first rollup, so its first period is rolled up as it ends. */
+	async seal(): Promise<void> {
+		if (!this.#cutoverSealed && this.firstKey !== undefined) await this.flushForExit();
 	}
 
 	#warnOnce(key: string, message: string) {

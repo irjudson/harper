@@ -36,7 +36,6 @@ const RESTART_RESPONSE = `Restarting ${PRODUCT_NAME}. This may take up to ${hdbT
 const INVALID_SERVICE_ERR = 'Invalid service';
 // setTimeout fires at once past a signed 32-bit delay
 const MAX_TIMER_MS = 2 ** 31 - 1;
-// how long a restart waits for the analytics history to take what main received
 const ANALYTICS_EXIT_DRAIN_MS = 5000;
 const ISOLATED_TOPOLOGY_REQUEST_TIMEOUT_MS = 5000;
 

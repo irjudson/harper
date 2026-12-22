@@ -329,7 +329,6 @@ suite('analytics history on a node that does not set it', (ctx: ContextWithHarpe
 });
 
 suite('analytics history across a stop (harper#5438)', (ctx: ContextWithHarper) => {
-	// 5-second finest windows under 10-second periods
 	const config = { threads: { count: 1 }, analytics: { aggregatePeriod: 10, history: true } };
 	const WINDOW = 5000;
 	const PERIOD = 10000;
@@ -425,10 +424,9 @@ suite('analytics history across a stop (harper#5438)', (ctx: ContextWithHarper) 
 		await sendOperation(ctx.harper, { operation: 'restart' });
 		await exited;
 		await startHarper(ctx, { config });
-		// a restart ends the workers without their last report
-		deepStrictEqual(shape(await rowsOf('history-restart', since)), [
-			{ id: windowStart, path: 'reported', count: 1, period: WINDOW },
-		]);
+		// a restart ends the workers without their last report, though an ordinary one may have carried the other tag
+		const rows = (await rowsOf('history-restart', since)).filter(({ path }) => path === 'reported');
+		deepStrictEqual(shape(rows), [{ id: windowStart, path: 'reported', count: 1, period: WINDOW }]);
 	});
 
 	test('a kill loses at most about one window and a report interval, and nothing before', async () => {

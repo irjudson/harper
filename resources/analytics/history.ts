@@ -41,9 +41,10 @@ function historyTiers(periodMs: number = envGet(CONFIG_PARAMS.ANALYTICS_AGGREGAT
 	if (!(periodMs > 0)) {
 		const period = newestTierPeriod((name) => periodOf(name, 'tier-1-'));
 		const finest = newestTierPeriod((name) => periodOf(name, 'finest-'));
-		periodMs = period?.period ?? 0;
+		// a store that stopped before its first period ended holds windows alone; any whole number of them is a period
+		periodMs = period?.period ?? (finest ? 12 * finest.period : 0);
 		// a finest log the period tier was written after belongs to an earlier layout
-		finestMs = finest && period && finest.written >= period.written - periodMs ? finest.period : periodMs;
+		finestMs = finest && (!period || finest.written >= period.written - periodMs) ? finest.period : periodMs;
 	}
 	return tiersFrom(envGet(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS), {
 		periodMs,
@@ -184,30 +185,32 @@ function writableStore(): HistoryStore | undefined {
 	return history && !history.closing ? history : undefined;
 }
 
-/** Appends one window's entry; a window that fails to append is a gap, logged, and its period's other work goes on. */
-export async function appendHistoryWindow(cycle: Cycle): Promise<void> {
-	const history = writableStore();
-	if (!history) return;
+/** Appends one window's entry; false when it is not stored: a gap, and its period's other work goes on. */
+export async function appendHistoryWindow(cycle: Cycle, history = writableStore()): Promise<boolean> {
+	if (!history) return false;
 	try {
 		await history.writeCycle(cycle);
+		return true;
 	} catch (error) {
 		log.warn('Writing analytics history failed; this window is missing from it', error);
+		return false;
 	}
 }
 
 /**
  * A period's end: its last window's entry, then the rollups, the first through `through` (every window before it is
- * appended), then the flush and the hourly purge.
+ * appended), then the flush and the hourly purge. Resolves whether the entry is stored.
  */
-export async function writeHistoryPeriod(cycle: Cycle | undefined, through?: number): Promise<void> {
+export async function writeHistoryPeriod(cycle: Cycle, through?: number): Promise<boolean> {
 	const history = writableStore();
-	if (!history) return;
+	if (!history) return false;
 	if (rollupsStopped) history.stopping = true;
-	if (cycle) {
+	const stored = await appendHistoryWindow(cycle, history);
+	if (!history.stopping) {
 		try {
-			await history.writeCycle(cycle);
+			await history.seal();
 		} catch (error) {
-			log.warn('Writing analytics history failed; this window is missing from it', error);
+			if (!history.closing) log.warn('Syncing the first entries of analytics history failed', error);
 		}
 	}
 	for (let tier = 0; tier < history.tiers.length - 1 && !history.stopping; tier++) {
@@ -218,12 +221,13 @@ export async function writeHistoryPeriod(cycle: Cycle | undefined, through?: num
 		}
 	}
 	// a tier expires by age whether or not its rollup works
-	if (history.stopping || history.closing) return;
+	if (history.stopping || history.closing) return stored;
 	try {
 		await history.maintain();
 	} catch (error) {
 		if (!history.closing) log.warn('Flushing or purging analytics history failed', error);
 	}
+	return stored;
 }
 
 let rollupsStopped = false;
@@ -245,14 +249,7 @@ export async function drainHistoryForExit(windows: Cycle[]): Promise<Set<Cycle>>
 	if (!history) return new Set(windows);
 	history.stopping = true;
 	const unstored = new Set<Cycle>();
-	for (const cycle of windows) {
-		try {
-			await history.writeCycle(cycle);
-		} catch (error) {
-			unstored.add(cycle);
-			log.warn('Writing analytics history at shutdown failed; this window is missing from it', error);
-		}
-	}
+	for (const cycle of windows) if (!(await appendHistoryWindow(cycle, history))) unstored.add(cycle);
 	try {
 		await history.flushForExit();
 	} catch (error) {

@@ -1243,6 +1243,15 @@ describe('analytics windows waiting for a cycle', () => {
 		assert.strictEqual(waiting.droppedReports, 2);
 	});
 
+	it('counts what waits by the time it covers, whatever the length of the newest window', () => {
+		const waiting = new WaitingWindows(() => {});
+		for (let window = 0; window < 12; window++) waiting.add(report(1, ['p']), 1000 + window * 100, 100, 1000);
+		// as after history is turned off: windows of a whole period from here on
+		for (const time of [3000, 4000]) waiting.add(report(1, ['p']), time, 1000, 1000);
+		assert.strictEqual(waiting.windows, 14);
+		assert.strictEqual(waiting.droppedReports, 0);
+	});
+
 	it('counts a window whose cycle failed, with a warning of its own', () => {
 		const warnings = [];
 		const waiting = new WaitingWindows((message) => warnings.push(message));

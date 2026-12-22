@@ -280,6 +280,10 @@ describe('Test configValidator module', () => {
 				[{ aggregatePeriod: 60, historyFinestRetention: 'soon' }, 'historyFinestRetention'],
 				// keys are matched without case, as the configuration is applied
 				[{ aggregateperiod: 61, historyFinestPeriod: 5 }, 'must divide analytics.aggregatePeriod (61)'],
+				[{ aggregatePeriod: 60, historyfinestperiod: 2.5 }, 'historyFinestPeriod must be a whole number'],
+				[{ aggregatePeriod: 60, historyfinestperiod: '15' }, 'historyFinestPeriod must be a whole number'],
+				[{ aggregatePeriod: 0, historyfinestperiod: 0 }, 'historyFinestPeriod must be a whole number'],
+				[{ aggregatePeriod: 60, historyfinestretention: 'soon' }, 'historyFinestRetention must be a duration'],
 			];
 			for (const [analytics, message] of refused) {
 				const config = testUtils.deepClone(FAKE_CONFIG);

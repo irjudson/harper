@@ -13,7 +13,7 @@ interface Measure {
 	weight: number;
 }
 
-// What a finest window's series is, which decides how windows add up to a period (`addWindow`):
+// Flags of a finest window's series, which decide how windows add up to a period (`addWindow`).
 // a report row: its `period` is its window's length
 export const REPORT_ROW = 1;
 // a report row whose `count` and `total` are the window's amounts, not a gauge (`byThread`) or a cumulative series
@@ -35,7 +35,7 @@ export interface SeriesState {
 	// `ratio` is totalSum / totalCount over the rows that carry `total` and a positive `count`, as bucketResults takes it
 	totalCount: number;
 	totalSum: number;
-	// REPORT_ROW, SUMMED, UNBINNED: set on a finest window's series only
+	// set on a finest window's series only
 	flags: number;
 }
 
@@ -85,7 +85,7 @@ export function stateFromRow(
 	return state;
 }
 
-function cloneState(state: SeriesState): SeriesState {
+export function cloneState(state: SeriesState): SeriesState {
 	const numbers = new Map<string, Measure>();
 	for (const [name, measure] of state.numbers) numbers.set(name, { ...measure });
 	let histogram: Histogram | undefined;

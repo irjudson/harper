@@ -306,7 +306,10 @@ async function drainAnalyticsForExit(): Promise<void> {
 	await runningAggregation?.catch(() => {});
 	const cycles: Cycle[] = [];
 	const windowOf = new Map<Cycle, ReportedWindow>();
-	if (gathering?.store && gathering.lastEntry) cycles.push(gathering.lastEntry);
+	if (gathering?.store && gathering.lastEntry) {
+		cycles.push(gathering.lastEntry);
+		windowOf.set(gathering.lastEntry, gathering.lastWindow);
+	}
 	for (const window of waitingWindows.takeAll()) {
 		try {
 			const period = gatheredPeriod(window.periodStart, window.periodMs, window.end - window.start);
@@ -324,7 +327,7 @@ async function drainAnalyticsForExit(): Promise<void> {
 	}
 	for (const cycle of await drainHistoryForExit(cycles)) {
 		const window = windowOf.get(cycle);
-		if (window) waitingWindows.drop(window, 'Analytics that waited at shutdown were not stored');
+		if (window) waitingWindows.drop(window, WINDOW_NOT_STORED);
 	}
 }
 
@@ -635,7 +638,7 @@ export async function storeVolumeMetrics(analyticsTable: Table, databases: Datab
 			try {
 				const [firstTable] = Object.values(tables);
 				const storageStats = await firstTable?.getStorageStats();
-				if (!storageStats) {
+				if (!storageStats || analyticsExiting) {
 					return;
 				}
 				const metric = {
@@ -1310,7 +1313,7 @@ export class PeriodAggregate {
 	/**
 	 * After `finish()`: each row of the window, stamped `time`, as a finest entry stores it, with what decides how windows
 	 * add up to a period (`addWindow`): every row is a report row; one that is not a gauge or cumulative is summed, with
-	 * the samples each of its measures was weighed by.
+	 * the samples each of its measures was weighed by. The rows are the caller's from here on.
 	 */
 	windowRows(histograms: Map<string, Histogram>, time: number): WindowRow[] {
 		const rows: WindowRow[] = [];
@@ -1323,14 +1326,13 @@ export class PeriodAggregate {
 				flags |= SUMMED;
 				weights = this.#measureCounts.get(action);
 			}
-			rows.push({ key, row: { ...action }, histogram: histograms.get(key), flags, weights });
+			rows.push({ key, row: action, histogram: histograms.get(key), flags, weights });
 		}
 		return rows;
 	}
 }
 
 interface WindowRow extends CycleRow {
-	// the row's key in its window's `PeriodAggregate`, the same in every window of the period
 	key: string;
 }
 
@@ -1360,6 +1362,7 @@ export class WaitingWindows {
 	droppedReports = 0;
 	#sealed: ReportedWindow[] = [];
 	#sealedRows = 0;
+	#sealedMs = 0;
 	#open: ReportedWindow | undefined;
 	#warn: (message: string) => void;
 
@@ -1406,6 +1409,7 @@ export class WaitingWindows {
 		const due = this.#sealed;
 		this.#sealed = [];
 		this.#sealedRows = 0;
+		this.#sealedMs = 0;
 		const open = this.#open;
 		if (
 			open &&
@@ -1439,14 +1443,15 @@ export class WaitingWindows {
 		window.sealed = true;
 		this.#sealed.push(window);
 		this.#sealedRows += window.aggregate.actions.size;
-		// as many periods' worth of windows as periods waited before; the newest sealed one stays whatever its size
-		const windowsPerPeriod = Math.max(1, Math.round(window.periodMs / (window.end - window.start)));
+		this.#sealedMs += window.end - window.start;
+		// the newest sealed one stays whatever its size
 		while (
-			this.#sealed.length > MAX_WAITING_PERIODS * windowsPerPeriod ||
-			(this.#sealedRows > MAX_WAITING_ROWS && this.#sealed.length > 1)
+			this.#sealed.length > 1 &&
+			(this.#sealedMs > MAX_WAITING_PERIODS * window.periodMs || this.#sealedRows > MAX_WAITING_ROWS)
 		) {
 			const dropped = this.#sealed.shift();
 			this.#sealedRows -= dropped.aggregate.actions.size;
+			this.#sealedMs -= dropped.end - dropped.start;
 			this.drop(dropped, 'Analytics aggregation is behind');
 		}
 	}
@@ -1461,8 +1466,9 @@ export class WaitingWindows {
 }
 
 const waitingWindows = new WaitingWindows();
-// The aggregation period's length, which the scheduler never varies, and the window length of the period now open.
+const WINDOW_NOT_STORED = 'Analytics history did not store a window';
 let cyclePeriod: number | undefined;
+// the window length of the period now open
 let windowPlan: { periodEnd: number; length: number } | undefined;
 
 /** The length of a window opening at `time`: the period's, chosen when its first window opens. */
@@ -1484,7 +1490,7 @@ interface GatheredPeriod {
 	end: number;
 	// of its windows
 	length: number;
-	// its sink, decided when a cycle first meets the period
+	// whether its sink is the history store
 	store: boolean;
 	// whether its windows are added up into rows: for the table, or for the listeners there were when it began
 	listened: boolean;
@@ -1494,19 +1500,18 @@ interface GatheredPeriod {
 	reports: number;
 	first: number;
 	last: number;
-	// the rows of its only window, as `PeriodAggregate` finished them
+	// the rows of its only window; from a second one on, `sums`
 	single?: WindowRow[];
-	// from a second window on, each row's state, its windows added up
 	sums?: Map<string, { labels: Record<string, any>; state: SeriesState }>;
 	// with the store: its last window's entry, which the period work appends with the main thread's own rows
 	lastEntry?: Cycle;
+	lastWindow?: ReportedWindow;
 }
 
 let gathering: GatheredPeriod | undefined;
 let workedThrough: number | undefined;
 // the end of the newest period an elapsed close worked before the clock reached it
 let measuredThrough: number | undefined;
-// the newest hdb_analytics id this node minted
 let lastTableRowTime = -Infinity;
 
 function gatheredPeriod(start: number, periodMs: number, length: number): GatheredPeriod {
@@ -1571,6 +1576,10 @@ function addToPeriod(period: GatheredPeriod, window: ReportedWindow, rows: Windo
 	addRows(period.sums, rows);
 }
 
+async function storeWindow(cycle: Cycle, window: ReportedWindow): Promise<void> {
+	if (!(await appendHistoryWindow(cycle))) waitingWindows.drop(window, WINDOW_NOT_STORED);
+}
+
 /** A window that is over: into its period, and with the store, its entry, unless it is the period's last. */
 async function takeWindow(window: ReportedWindow, periodMs: number): Promise<void> {
 	const period = gatheredPeriod(window.periodStart, periodMs, window.end - window.start);
@@ -1585,11 +1594,12 @@ async function takeWindow(window: ReportedWindow, periodMs: number): Promise<voi
 	addToPeriod(period, window, rows);
 	if (!period.store) return;
 	const cycle: Cycle = { rows, min: storeKey(window.start) };
-	if (window.end < period.end) await appendHistoryWindow(cycle);
+	if (window.end < period.end) await storeWindow(cycle, window);
 	else {
 		// a clock that held still can close the period's last window more than once
-		if (period.lastEntry) await appendHistoryWindow(period.lastEntry);
+		if (period.lastEntry) await storeWindow(period.lastEntry, period.lastWindow);
 		period.lastEntry = cycle;
+		period.lastWindow = window;
 	}
 }
 
@@ -1625,7 +1635,6 @@ async function workPeriodsBefore(
 	if (boundary > workedThrough) {
 		workedThrough = boundary;
 		const length = historyKept() ? historyWindowMs(periodMs) : periodMs;
-		// an elapsed close already measured this period
 		const collect = boundary === nowBoundary && boundary !== measuredThrough;
 		await workPeriod(emptyPeriod(boundary - periodMs, periodMs, length), periodMs, collect, boundary);
 		worked = true;
@@ -1672,7 +1681,8 @@ async function workPeriod(period: GatheredPeriod, periodMs: number, collect: boo
 	} finally {
 		const cycle = historyCycle;
 		historyCycle = undefined;
-		if (cycle) await writeHistoryPeriod(cycle, through);
+		if (cycle && !(await writeHistoryPeriod(cycle, through)) && period.lastWindow)
+			waitingWindows.drop(period.lastWindow, WINDOW_NOT_STORED);
 	}
 }
 
@@ -1695,10 +1705,11 @@ async function periodRowsAndMeasurements(period: GatheredPeriod, periodMs: numbe
 			}
 			return delay;
 		})();
-	// its only window's rows, for the period's length, or its windows added up into the rows the period's reports fold to
+	// its only window's rows, copied where its store entry holds them too, or its windows added up into the rows the
+	// period's reports fold to
 	const rows: CycleRow[] = !period.single
 		? []
-		: period.length < periodMs
+		: period.store || period.length < periodMs
 			? period.single.map((cycleRow) => ({ ...cycleRow, row: { ...cycleRow.row, period: periodMs } }))
 			: period.single;
 	if (period.sums) {
@@ -1715,7 +1726,7 @@ async function periodRowsAndMeasurements(period: GatheredPeriod, periodMs: numbe
 		throw error;
 	}
 	const hasUpdates = period.reports > 0;
-	if (rows.length && !analyticsExiting) {
+	if (rows.length && analyticsAggregateListeners.length && !analyticsExiting) {
 		// each listener its own iterator over rows no later period reuses
 		const delivered = rows.map(({ row }) => row);
 		for (const listener of analyticsAggregateListeners) callListener(listener, 'aggregate', delivered.values());
@@ -1729,11 +1740,13 @@ async function periodRowsAndMeasurements(period: GatheredPeriod, periodMs: numbe
 			: (performance as any).eventLoopUtilization();
 		// don't record boring entries
 		if (hasUpdates || active * 10 > idle) {
+			const latency = await taskQueueLatency;
+			if (analyticsExiting) return;
 			const value = {
 				metric: METRIC.MAIN_THREAD_UTILIZATION,
 				idle: idle - lastIdle,
 				active: active - lastActive,
-				taskQueueLatency: await taskQueueLatency,
+				taskQueueLatency: latency,
 				time: now,
 				...process.memoryUsage(),
 			};
@@ -1771,7 +1784,6 @@ async function periodRowsAndMeasurements(period: GatheredPeriod, periodMs: numbe
 
 		// database storage volume metrics
 		await storeVolumeMetrics(analyticsTable, databases);
-		// exit began while the probe ran: the period's entry goes to the drain as it is
 		if (analyticsExiting) return;
 
 		// rocksdb engine stats (only for RocksDB-backed databases)
