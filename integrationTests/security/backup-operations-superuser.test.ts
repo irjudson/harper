@@ -243,7 +243,8 @@ suite('backup operations are super_user only for real roles', { skip: skipSuite 
 				for (const record of readdirSync(join(root, entry.name))) {
 					if (/\.(intent|intent-tmp|restoring|dropping|tmp)$/.test(record)) restoreRecords.push(record);
 				}
-			} else databases.push(entry.name);
+				// the analytics history store, which opens on its own schedule
+			} else if (entry.name !== '`analytics`') databases.push(entry.name);
 		}
 		return { databases: databases.sort(), restoreRecords: restoreRecords.sort() };
 	}
