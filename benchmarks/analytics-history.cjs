@@ -19,7 +19,9 @@ const { databases } = require('#src/resources/databases');
 const { server } = require('#src/server/Server');
 const { stableNodeId } = require('#src/resources/analytics/hostnames');
 const { get } = require('#src/resources/analytics/read');
-const { HistoryStore, DEFAULT_TIERS } = require('#src/resources/analytics/historyStore');
+const { HistoryStore, tiersFrom } = require('#src/resources/analytics/historyStore');
+// the coarse tiers this benchmark measures: one entry a minute, then 10-minute and 1-hour buckets, no finest tier
+const DEFAULT_TIERS = tiersFrom(undefined, { periodMs: 60000, finestMs: 60000 });
 const { readHistory } = require('#src/resources/analytics/historyRead');
 const { stateFromRow, foldState, newState } = require('#src/resources/analytics/historyBlock');
 const {

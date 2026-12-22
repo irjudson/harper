@@ -70,6 +70,31 @@ const historyTiersConstraints = array
 	.optional()
 	.empty(null);
 
+// The finest window divides the aggregation period, so every period, and every coarser bucket, is whole windows.
+function checkHistoryFinest(analytics: Record<string, any>, helpers: any) {
+	// config keys are matched without case, as the configuration is applied
+	const setting = (name: string) =>
+		analytics?.[
+			Object.keys(analytics ?? {})
+				.filter((key) => key.toLowerCase() === name.toLowerCase())
+				.pop() ?? name
+		];
+	const period = setting('aggregatePeriod');
+	if (!(typeof period === 'number' && period > 0)) return analytics;
+	// as the scheduler takes it, so what passes here is what runs
+	const periodMs = period * 1000;
+	const finest = setting('historyFinestPeriod');
+	if (finest != null && periodMs % (finest * 1000) !== 0)
+		return helpers.message(
+			`analytics.historyFinestPeriod (${finest}) must divide analytics.aggregatePeriod (${period}) into whole windows`
+		);
+	const finestMs = finest != null ? finest * 1000 : periodMs % 5000 === 0 ? 5000 : periodMs;
+	const retention = setting('historyFinestRetention');
+	if (retention != null && finestMs < periodMs && hdbUtils.parseDurationMs(retention) < 2 * periodMs)
+		return helpers.message('analytics.historyFinestRetention must be at least twice analytics.aggregatePeriod');
+	return analytics;
+}
+
 const DEFAULT_LOG_FOLDER = 'log';
 const DEFAULT_COMPONENTS_FOLDER = 'components';
 const INVALID_SIZE_UNIT_MSG = 'Invalid logging.rotation.maxSize unit. Available units are G, M or K';
@@ -550,6 +575,14 @@ export function configValidator(configJson, skipFsValidation = false) {
 			aggregatePeriod: number,
 			replicate: boolean.optional(),
 			history: boolean.optional(),
+			// whole seconds, at least the one-second report cadence; `convert: false`, as for a tier period
+			historyFinestPeriod: number.integer().min(1).optional().empty(null).prefs({ convert: false }),
+			historyFinestRetention: Joi.alternatives([
+				number.custom(checkHistoryRetention),
+				string.custom(checkHistoryRetention),
+			])
+				.optional()
+				.empty(null),
 			historyTiers: historyTiersConstraints,
 			metricsPort: number.integer().min(1).max(65535).optional().empty(null),
 			metricsHost: bindHostConstraints,
@@ -562,7 +595,7 @@ export function configValidator(configJson, skipFsValidation = false) {
 				.unknown(false)
 				.strict()
 				.optional(),
-		}),
+		}).custom(checkHistoryFinest),
 		replication: Joi.object({
 			hostname: bareHostConstraints,
 			url: nodeUrlConstraints,

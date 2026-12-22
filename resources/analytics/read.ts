@@ -428,8 +428,8 @@ export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetA
 				startTime,
 				endTime,
 				bucketMs: undefined,
-				// coalesced once, below, over both sources
-				coalesceTime: undefined,
+				// the table's rows of one period are minted apart; the store's rows of an entry already share its id
+				coalesceTime: opts?.bucketMs ? undefined : opts?.coalesceTime,
 				...(checkNode
 					? { log: undefined, additionalConditions: searchConditions, getAttributes: undefined }
 					: {
@@ -442,9 +442,6 @@ export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetA
 		},
 	});
 	if (!history) return tableGet(metric, opts);
-	// a bucketed read does not coalesce, as today's table path does not
-	if (opts?.coalesceTime && !opts.bucketMs)
-		return coalesceResults(history, envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD) * 1000);
 	return history;
 }
 
