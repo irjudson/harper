@@ -178,7 +178,7 @@ describe('analytics history store against hdb_analytics', function () {
 		console.log(JSON.stringify(results, null, '\t'));
 		for (const result of results) {
 			console.log(
-				`${result.scale} series/min | disk/year: table ${result.table.diskPerYearMB} MB, store ${result.store.diskMB} MB | ` +
+				`${result.scale} series/min, no finest tier | disk/year: table ${result.table.diskPerYearMB} MB, store ${result.store.diskMB} MB | ` +
 					`24 h: table ${result.table.query24h} ms, store ${result.store.query24h.elapsed} ms | ` +
 					`30 d: table ~${result.table.query30d} ms, store ${result.store.query30d.elapsed} ms | ` +
 					`1 y: table ~${result.table.query1y} ms, store ${result.store.query1y.elapsed} ms | ` +

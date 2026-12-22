@@ -41,10 +41,9 @@ function historyTiers(periodMs: number = envGet(CONFIG_PARAMS.ANALYTICS_AGGREGAT
 	if (!(periodMs > 0)) {
 		const period = newestTierPeriod((name) => periodOf(name, 'tier-1-'));
 		const finest = newestTierPeriod((name) => periodOf(name, 'finest-'));
-		// a store that stopped before its first period ended holds windows alone; any whole number of them is a period
-		periodMs = period?.period ?? (finest ? 12 * finest.period : 0);
+		periodMs = period?.period ?? 0;
 		// a finest log the period tier was written after belongs to an earlier layout
-		finestMs = finest && (!period || finest.written >= period.written - periodMs) ? finest.period : periodMs;
+		finestMs = finest && period && finest.written >= period.written - periodMs ? finest.period : periodMs;
 	}
 	return tiersFrom(envGet(CONFIG_PARAMS.ANALYTICS_HISTORYTIERS), {
 		periodMs,

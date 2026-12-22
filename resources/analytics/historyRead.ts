@@ -49,13 +49,13 @@ function labelsOnly(conditions: Conditions): boolean {
 }
 
 /**
- * Which tiers a read may use, coarsest last: with `bucket_ms`, only tiers whose period divides it, and no finest tier
- * once a bucket holds whole aggregation periods, so a bucket's rows are periods and the one running is in none.
+ * Which tiers a read may use, coarsest last: with `bucket_ms`, only tiers whose period divides it. Only a `bucket_ms`
+ * shorter than the aggregation period reads the finest tier: any other read has period rows, the one running in none.
  */
 function usableTiers(store: HistoryStore, bucketMs: number | undefined): number[] {
 	const usable = [];
 	store.tiers.forEach((tier, index) => {
-		if (bucketMs && index < store.periodTier && bucketMs >= store.tiers[store.periodTier].period) return;
+		if (index < store.periodTier && !(bucketMs < store.tiers[store.periodTier].period)) return;
 		if (!usable.length || !bucketMs || (tier.period <= bucketMs && bucketMs % tier.period === 0)) usable.push(index);
 	});
 	return usable;

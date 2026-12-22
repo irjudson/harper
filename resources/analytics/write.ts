@@ -1490,7 +1490,7 @@ interface GatheredPeriod {
 	end: number;
 	// of its windows
 	length: number;
-	// whether its sink is the history store
+	// its sink is the history store
 	store: boolean;
 	// whether its windows are added up into rows: for the table, or for the listeners there were when it began
 	listened: boolean;

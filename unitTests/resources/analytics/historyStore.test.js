@@ -624,7 +624,7 @@ describe('analytics history store', function () {
 			if (tier === 1 && ++asked === 2) this.stopping = true;
 			return newestKey.call(this, tier);
 		};
-		await store.rollup(0);
+		assert.strictEqual(await store.rollup(0), 0);
 		delete store.newestKey;
 		assert.strictEqual(asked, 2);
 		assert.strictEqual(store.newestKey(1), undefined);

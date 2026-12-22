@@ -530,7 +530,7 @@ export class HistoryStore {
 			const key = seriesKey(labels);
 			const id = this.#seriesIdByKey.get(key) ?? staged.seriesIdByKey.get(key) ?? this.#stageSeries(labels, staged);
 			const index = ids.indexOf(id);
-			if (index >= 0) mergeSeries(states[index], overflow, periods);
+			if (index >= 0) mergeSeries((states[index] = cloneState(states[index])), overflow, periods);
 			else {
 				ids.push(id);
 				states.push(overflow);
@@ -684,6 +684,7 @@ export class HistoryStore {
 			// the fold ends early at shutdown; the next start folds the bucket again
 			if (this.stopping) break;
 			await this.#writeRollup(tierIndex + 1, bucketStart, byMetric);
+			if (this.stopping) break;
 			if (damage.entries)
 				log.warn?.(
 					`Analytics history could not decode ${damage.entries} entries of the ${this.tiers[tierIndex + 1].name} bucket at ${new Date(bucketStart).toISOString()}; ${damage.rebuilt} were folded from a finer tier instead, the rest are left out`,
@@ -784,6 +785,7 @@ export class HistoryStore {
 		for (const series of byMetric.values())
 			for (const { state } of series) if (state.rows > periods) periods = state.rows;
 		for (const [metric, series] of byMetric) {
+			if (this.stopping) return;
 			const block = await this.#prepareBlock(metric, series, staged, key, budget, periods);
 			if (!block) continue;
 			fields[metric] = encodeBlock(block);

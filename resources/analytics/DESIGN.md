@@ -131,7 +131,7 @@ through `historyCycle`. Reads splice the two sources at one point:
   is no evidence: any other error counts as evidence. The latch lasts for the process, since a later open would put
   a cutover above periods the table took.
 - **One cutover.** `firstKey`, the first entry's key in tier 0 (the finest), read from tier 0 until it is sealed (`#sealCutover`,
-  only in `maintain`): a flush makes the entry durable, then the marker is written and `syncWal()`ed, so a power
+  before the first rollup, in `maintain` and at exit): a flush makes the entry durable, then the marker is written and `syncWal()`ed, so a power
   loss cannot keep the marker and lose the entry. Whether it is sealed is read from the store at open only: a marker
   this process wrote is readable before it is synced. No rollup runs before that, or a coarser tier could hold
   cycles below a cutover read back from tier 1. A read takes table rows below it and store entries from it on
@@ -144,6 +144,9 @@ through `historyCycle`. Reads splice the two sources at one point:
   except in the coarser bucket where a finer tier's oldest entry falls, which the coarser tier answers whole. A
   coarse bucket that began before the cutover holds only cycles from it on, so `plan` splits the table interval at
   that entry; rows stay in time order and each bucket is emitted once.
+- **The finest tier answers only a `bucket_ms` shorter than the period** (`usableTiers`). Any other read has a row per
+  aggregation period for recent time, as `hdb_analytics` does, so a caller's row count and what `count` means do not
+  change with history on.
 - **Overflow is a series.** Series past the per-entry or lifetime caps merge into `path: '(other)'` (`mergeSeries`:
   per-row measures sum, a cumulative series' counters without dividing by the periods covered, the rest fold as
   usual), which the store serves like any series. Conditions on measures are checked on the store's rows, so no read

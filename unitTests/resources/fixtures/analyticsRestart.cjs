@@ -76,8 +76,9 @@ async function restart() {
 	assert.deepStrictEqual(keys(stored.primaryStore), []);
 	if (variant !== 'history') return;
 	const found = [];
-	for await (const row of await get('restart-probe', { startTime: 0 })) found.push(row.path);
-	assert.deepStrictEqual(found, ['before-restart', 'after-restart'], 'both processes’ periods are read from the store');
+	// the store's minute may still be running, so its windows are read
+	for await (const row of await get('restart-probe', { startTime: 0, bucketMs: 5000 })) found.push(row.path);
+	assert.deepStrictEqual(found, ['before-restart', 'after-restart'], 'both processes’ reports are read from the store');
 	// awaited, and issued after the cycle's writes, so a row a cycle wrote would be committed and listed too
 	const marker = [getNextMonotonicTime(), 0];
 	await getDatabases().system.hdb_analytics.put(marker, { metric: 'restart-marker' });

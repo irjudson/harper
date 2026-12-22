@@ -733,38 +733,37 @@ describe('analytics history reads', function () {
 			);
 		});
 
-		it('reads a recent window from the finest tier and an older one from tier 1', async () => {
+		it('reads a row a period without bucket_ms, however recent, and the windows only for a shorter bucket_ms', async () => {
 			const base = (Math.floor(getNextMonotonicTime() / PERIOD) - 6) * PERIOD;
 			seedPeriods(base);
 			await analytics.runAggregationCycle(PERIOD, PERIOD);
 			// as of a moment when the finest tier's second reaches back to the third period, not to the first
-			const now = base + 3 * PERIOD + 700;
-			const recent = await readAt(now, { startTime: base + 2 * PERIOD, endTime: base + 3 * PERIOD });
+			const endTime = base + 3 * PERIOD;
+			const now = endTime + 700;
+			const periods = [0, 3, 6].map((first) => [base + first * WINDOW, 2 * (3 * first + 6), PERIOD, undefined]);
+			const shape = (rows) => rows.map((row) => [row.id, row.count, row.period, row.bucketRows]);
+			assert.deepStrictEqual(shape(await readAt(now, { startTime: base, endTime })), periods);
+			// inside the finest tier's reach too
+			assert.deepStrictEqual(shape(await readAt(now, { startTime: base + 2 * PERIOD, endTime })), periods.slice(2));
+
+			const windows = [6, 7, 8].map((window) => [base + window * WINDOW, 2 * (window + 1), WINDOW, 1]);
 			assert.deepStrictEqual(
-				recent.map((row) => [row.id, row.count, row.period]),
-				[6, 7, 8].map((window) => [base + window * WINDOW, 2 * (window + 1), WINDOW])
+				shape(await readAt(now, { startTime: base + 2 * PERIOD, endTime, bucketMs: WINDOW })),
+				windows
 			);
-			const older = await readAt(now, { startTime: base, endTime: base + 3 * PERIOD });
+
+			// a condition on a measure is checked on the rows the read returns or folds: periods, or windows
+			const busy = { additionalConditions: [{ attribute: 'count', comparator: 'greater_than_equal', value: 16 }] };
+			assert.deepStrictEqual(shape(await readAt(now, { startTime: base, endTime, ...busy })), periods.slice(1));
 			assert.deepStrictEqual(
-				older.map((row) => [row.id, row.count, row.period, row.bucketRows]),
-				[0, 3, 6].map((first) => [base + first * WINDOW, 2 * (3 * first + 6), PERIOD, undefined]),
-				'tier-1 rows are aggregation periods, as hdb_analytics rows are'
+				shape(await readAt(now, { startTime: base + 2 * PERIOD, endTime, bucketMs: WINDOW, ...busy })),
+				windows.slice(1)
 			);
-			// a condition on a measure: each part from the finest tier that holds it, here the finest throughout
-			const conditioned = await readAt(now, {
-				startTime: base,
-				endTime: base + 3 * PERIOD,
-				additionalConditions: [{ attribute: 'count', comparator: 'greater_than_equal', value: 10 }],
-			});
-			assert.deepStrictEqual(
-				conditioned.map((row) => [row.id, row.count]),
-				[4, 5, 6, 7, 8].map((window) => [base + window * WINDOW, 2 * (window + 1)]),
-				'the condition is checked on the windows, not on the periods they add up to'
-			);
+
 			// a bucket_ms shorter than the period, from before the finest tier's reach or from the start: tier 1, each row in
 			// its bucket
 			for (const startTime of [base, undefined]) {
-				const bucketed = await readAt(now, { startTime, endTime: base + 3 * PERIOD, bucketMs: 150 });
+				const bucketed = await readAt(now, { startTime, endTime, bucketMs: 150 });
 				assert.deepStrictEqual(
 					bucketed.map((row) => [row.id, row.period]),
 					[0, 3, 6].map((first) => [base + first * WINDOW, PERIOD]),
@@ -772,11 +771,23 @@ describe('analytics history reads', function () {
 				);
 			}
 			// a bucket of whole periods takes them from tier 1 alone, inside the finest tier's reach too
-			const periods = await readAt(now, { startTime: base + 2 * PERIOD, endTime: base + 3 * PERIOD, bucketMs: PERIOD });
-			assert.deepStrictEqual(
-				periods.map((row) => [row.id, row.count, row.period, row.bucketRows]),
-				[[base + 2 * PERIOD, 2 * (3 * 6 + 6), PERIOD, 1]]
-			);
+			assert.deepStrictEqual(shape(await readAt(now, { startTime: base + 2 * PERIOD, endTime, bucketMs: PERIOD })), [
+				[base + 2 * PERIOD, 2 * (3 * 6 + 6), PERIOD, 1],
+			]);
+		});
+
+		it('leaves the period still running out of a read, but for its windows with a shorter bucket_ms', async () => {
+			await analytics.runAggregationCycle(PERIOD, PERIOD);
+			const running = Math.floor(getNextMonotonicTime() / PERIOD) * PERIOD;
+			await getHistoryStore().writeCycle({
+				min: running,
+				rows: [{ row: { metric, path: 'p', count: 5, total: 10, period: WINDOW } }],
+			});
+			const read = async (options) =>
+				(await collect(get(metric, { startTime: running, ...options }))).map((row) => [row.id, row.count]);
+			assert.deepStrictEqual(await read({}), []);
+			assert.deepStrictEqual(await read({ bucketMs: PERIOD }), []);
+			assert.deepStrictEqual(await read({ bucketMs: WINDOW }), [[running, 5]]);
 		});
 
 		it('rolls up the first period a new store holds as that period ends', async () => {
@@ -927,6 +938,14 @@ describe('analytics history reads', function () {
 				getHistoryStore().firstKey >= Math.floor(activatedAt / 300) * 300 - 300,
 				'the cutover is in the period of the activation, or the one before'
 			);
+			// without the deleted markers of the helper above
+			let newestRow = -Infinity;
+			for (const { key, value } of databases.system.hdb_analytics.primaryStore.getRange({
+				start: [start],
+				end: [Infinity],
+			}))
+				if (value?.metric) newestRow = Math.max(newestRow, key[0]);
+			assert.ok(newestRow > start && newestRow < getHistoryStore().firstKey, 'the table keeps every row it took');
 			assert.deepStrictEqual(await pathsSince(metric, start), ['held', 'activated']);
 		});
 
@@ -1355,53 +1374,6 @@ describe('analytics history reads', function () {
 		);
 	});
 
-	it('coalesces the table rows a node condition keeps, not into one it leaves out', async () => {
-		const metric = 'history-node-coalesce';
-		const base = Math.floor(Date.now() / 1000) * 1000 - 20000;
-		await databases.system.hdb_analytics.put([base, nodeId + 1], { metric, path: 'a', count: 7, src: 'table' });
-		await cycle(base + 100, rows(metric, 'a', 1), { history: false });
-		await cycle(base + 200, rows(metric, 'a', 2), { history: false });
-		await cycle(base + 1000, rows(metric, 'a', 3));
-		const additionalConditions = [{ attribute: 'node', comparator: 'equals', value: server.hostname }];
-		const read = await collect(
-			get(metric, { startTime: base - 1, endTime: base + 2000, coalesceTime: true, additionalConditions })
-		);
-		assert.deepStrictEqual(
-			read.map((row) => [row.id, row.count]),
-			[
-				[base + 100, 1],
-				[base + 100, 2],
-				[base + 1000, 3],
-			]
-		);
-	});
-
-	it('reads, with aggregatePeriod 0, a store that stopped before its first period ended', async () => {
-		const metric = 'history-finest-only';
-		const base = Math.floor(Date.now() / 5000) * 5000 - 20000;
-		// the configured layout: 5-second windows under this file's one-hour period
-		resetHistoryForTests();
-		await cycle(base, rows(metric, 'a', 2), { table: false });
-		assert.deepStrictEqual(
-			getHistoryStore()
-				.tiers.slice(0, 2)
-				.map(({ name }) => name),
-			['finest-5000', 'tier-1-3600000']
-		);
-		await closeHistoryStore();
-		resetHistoryForTests();
-		setProperty(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD, 0);
-		try {
-			const read = await collect(get(metric, { startTime: base - 1, endTime: base + 1000 }));
-			assert.deepStrictEqual(
-				read.map((row) => [row.id, row.count]),
-				[[base, 2]]
-			);
-		} finally {
-			setProperty(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD, 3600);
-		}
-	});
-
 	it('answers get_attributes, label conditions, the log filter and coalesce_time from the store as the table does', async () => {
 		const metric = 'history-options';
 		const base = Math.floor(Date.now() / 1000) * 1000 - 20000;
@@ -1420,6 +1392,7 @@ describe('analytics history reads', function () {
 			{ additionalConditions: [{ attribute: 'path', comparator: 'equals', value: 'b' }] },
 			{ additionalConditions: [{ attribute: 'method', comparator: 'equals', value: 'GET' }] },
 			{ log: 'y' },
+			{ coalesceTime: true },
 		];
 		for (const request of requests) {
 			const read = async () =>
@@ -1439,21 +1412,9 @@ describe('analytics history reads', function () {
 			get(metric, { startTime: base - 1, endTime: base + 4000, getAttributes: ['count'] })
 		);
 		assert.deepStrictEqual(Object.keys(selected[0]).sort(), ['count', 'id']);
-		// a store entry's rows already share its key, so coalesce_time leaves them; the table's rows of a period it joins
 		const coalesced = await collect(get(metric, { startTime: base - 1, endTime: base + 4000, coalesceTime: true }));
-		const uncoalesced = await collect(get(metric, { startTime: base - 1, endTime: base + 4000 }));
-		assert.deepStrictEqual(
-			coalesced.map((row) => row.id),
-			uncoalesced.map((row) => row.id)
-		);
-		setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, false);
-		try {
-			const fromTable = await collect(get(metric, { startTime: base - 1, endTime: base + 4000, coalesceTime: true }));
-			// the aggregate period of this file is an hour, so every table row takes the first row's time
-			assert.deepStrictEqual(new Set(fromTable.map((row) => row.id)), new Set([base]));
-		} finally {
-			setProperty(CONFIG_PARAMS.ANALYTICS_HISTORY, true);
-		}
+		// the aggregate period of this file is an hour, so every row takes the first row's time
+		assert.deepStrictEqual(new Set(coalesced.map((row) => row.id)), new Set([base]));
 	});
 
 	it('lists custom metrics from the store alone when the window starts after the cutover', async () => {

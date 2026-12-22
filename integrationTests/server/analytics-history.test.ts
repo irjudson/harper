@@ -7,6 +7,7 @@
  *
  *   npm run build && npm run test:integration -- "integrationTests/server/analytics-history.test.ts"
  */
+import { once } from 'node:events';
 import { suite, test, before, after } from 'node:test';
 import { ok, strictEqual, deepStrictEqual } from 'node:assert';
 import { appendFileSync, existsSync } from 'node:fs';
@@ -366,8 +367,8 @@ suite('analytics history across a stop (harper#5438)', (ctx: ContextWithHarper) 
 		strictEqual(response.status, 200);
 		strictEqual((await response.json()).isMainThread, false, 'recorded on a worker');
 	}
-	const rowsOf = (metric: string, since: number): Promise<any[]> =>
-		sendOperation(ctx.harper, { operation: 'get_analytics', metric, start_time: since });
+	const windowsOf = (metric: string, since: number): Promise<any[]> =>
+		sendOperation(ctx.harper, { operation: 'get_analytics', metric, start_time: since, bucket_ms: WINDOW });
 
 	before(async () => {
 		await setupHarperWithFixture(ctx, FIXTURE_PATH, { config });
@@ -385,33 +386,35 @@ suite('analytics history across a stop (harper#5438)', (ctx: ContextWithHarper) 
 		await tag('history-stop', 'reported');
 		// the worker's report reaches the main thread
 		await sleep(REPORT_INTERVAL + 800);
-		deepStrictEqual(await rowsOf('history-stop', since), [], 'no cycle stored the open window');
+		deepStrictEqual(await windowsOf('history-stop', since), [], 'no cycle stored the open window');
 		// in the worker's report at exit only
 		await tag('history-stop', 'at-stop');
 		ok(Date.now() < windowStart + WINDOW, 'the stop starts inside the window');
 		await killHarper(ctx);
 		await startHarper(ctx, { config });
-		const rows = await rowsOf('history-stop', since);
+		const rows = await windowsOf('history-stop', since);
 		deepStrictEqual(shape(rows), [
 			{ id: windowStart, path: 'at-stop', count: 1, period: WINDOW },
 			{ id: windowStart, path: 'reported', count: 1, period: WINDOW },
 		]);
-		// the next process rolls the period the stop cut up into tier 1, which a bucket of whole periods reads alone
+		// the next process rolls the period the stop cut up into tier 1, which every read without a shorter bucket_ms has
 		const periodStart = Math.floor(windowStart / PERIOD) * PERIOD;
-		const periodRows = await poll(async () => {
-			const bucketed = await sendOperation(ctx.harper, {
-				operation: 'get_analytics',
-				metric: 'history-stop',
-				start_time: periodStart,
-				end_time: periodStart + PERIOD,
-				bucket_ms: PERIOD,
-			});
-			return bucketed.length === 2 ? bucketed : undefined;
-		}, 'the cut period reached tier 1');
-		deepStrictEqual(shape(periodRows), [
-			{ id: periodStart, path: 'at-stop', count: 1, period: PERIOD },
-			{ id: periodStart, path: 'reported', count: 1, period: PERIOD },
-		]);
+		for (const bucket of [{}, { bucket_ms: PERIOD }]) {
+			const periodRows = await poll(async () => {
+				const read = await sendOperation(ctx.harper, {
+					operation: 'get_analytics',
+					metric: 'history-stop',
+					start_time: periodStart,
+					end_time: periodStart + PERIOD,
+					...bucket,
+				});
+				return read.length === 2 ? read : undefined;
+			}, 'the cut period reached tier 1');
+			deepStrictEqual(shape(periodRows), [
+				{ id: periodStart, path: 'at-stop', count: 1, period: PERIOD },
+				{ id: periodStart, path: 'reported', count: 1, period: PERIOD },
+			]);
+		}
 	});
 
 	test('a restart stores what the main thread received of the window still open', async () => {
@@ -420,12 +423,12 @@ suite('analytics history across a stop (harper#5438)', (ctx: ContextWithHarper) 
 		await startHarper(ctx, { config, env: { HARPER_EXIT_ON_RESTART: 'true' } });
 		const since = Math.floor(Date.now() / WINDOW) * WINDOW;
 		const windowStart = await tagInsideOneWindow('history-restart', 'at-restart');
-		const exited = new Promise((resolve) => ctx.harper.process.once('exit', resolve));
+		const exited = once(ctx.harper.process, 'exit', { signal: AbortSignal.timeout(60_000) });
 		await sendOperation(ctx.harper, { operation: 'restart' });
 		await exited;
 		await startHarper(ctx, { config });
 		// a restart ends the workers without their last report, though an ordinary one may have carried the other tag
-		const rows = (await rowsOf('history-restart', since)).filter(({ path }) => path === 'reported');
+		const rows = (await windowsOf('history-restart', since)).filter(({ path }) => path === 'reported');
 		deepStrictEqual(shape(rows), [{ id: windowStart, path: 'reported', count: 1, period: WINDOW }]);
 	});
 
@@ -444,7 +447,7 @@ suite('analytics history across a stop (harper#5438)', (ctx: ContextWithHarper) 
 		else process.kill(-ctx.harper.process.pid!, 'SIGKILL');
 		await killHarper(ctx);
 		await startHarper(ctx, { config });
-		const stored = new Set((await rowsOf('history-kill', since)).map(({ path }) => path));
+		const stored = new Set((await windowsOf('history-kill', since)).map(({ path }) => path));
 		const kept = tagged.findLastIndex(({ path }) => stored.has(path));
 		ok(kept >= 0, 'the windows before the kill are stored');
 		deepStrictEqual(

@@ -415,7 +415,6 @@ export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetA
 	// none of them. The table half then searches without those conditions and checks them all on the resolved rows.
 	const searchConditions = conditions.map(withoutNode).filter((condition) => condition !== ALWAYS) as Conditions;
 	const checkNode = JSON.stringify(searchConditions) !== JSON.stringify(conditions);
-	const coalesceTime = !opts?.bucketMs && opts?.coalesceTime;
 	const history = historyRead(store, metric, {
 		getAttributes,
 		startTime: opts?.startTime,
@@ -429,8 +428,8 @@ export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetA
 				startTime,
 				endTime,
 				bucketMs: undefined,
-				// the table's rows of one period are minted apart; the store's rows of an entry already share its id
-				coalesceTime: coalesceTime && !checkNode,
+				// coalesced once, below, over both sources
+				coalesceTime: undefined,
 				...(checkNode
 					? { log: undefined, additionalConditions: searchConditions, getAttributes: undefined }
 					: {
@@ -438,14 +437,14 @@ export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetA
 								withNode && !selectsAll(getAttributes) ? [...withBucketInputs(getAttributes), 'node'] : getAttributes,
 						}),
 			})) as AsyncIterable<Metric>;
-			if (!checkNode) return rows;
 			// a bucketed read projects after its fold
-			const checked = checkedRows(rows, rowFilterFor(conditions), withNode ? undefined : getAttributes);
-			// after the check: no row takes the time of one it leaves out
-			return coalesceTime ? coalesceResults(checked, envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD) * 1000) : checked;
+			return checkNode ? checkedRows(rows, rowFilterFor(conditions), withNode ? undefined : getAttributes) : rows;
 		},
 	});
 	if (!history) return tableGet(metric, opts);
+	// a bucketed read does not coalesce, as today's table path does not
+	if (opts?.coalesceTime && !opts.bucketMs)
+		return coalesceResults(history, envGet(CONFIG_PARAMS.ANALYTICS_AGGREGATEPERIOD) * 1000);
 	return history;
 }
 
