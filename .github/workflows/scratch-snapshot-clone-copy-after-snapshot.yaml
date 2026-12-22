@@ -11,12 +11,19 @@ jobs:
   suite:
     name: threads=${{ matrix.threads }} ${{ matrix.suite }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         threads: [0, 2]
         suite: [new]
+        include:
+          - threads: 0
+            suite: snapshot
+          - threads: 0
+            suite: log-answer
+          - threads: 0
+            suite: other
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,6 +50,33 @@ jobs:
           HARPER_INTEGRATION_TEST_CONCURRENCY: '1'
           HARPER_CONFIG: ${{ format('{{"replication":{{"threads":{0}}}}}', matrix.threads) }}
         run: npm run pro:test:integration -- pro/integrationTests/cloneNode/cloneCopyAfterSnapshot.test.mjs
+
+      - name: Run the existing snapshot clone suite
+        if: matrix.suite == 'snapshot'
+        env:
+          HARPER_INTEGRATION_TEST_LOG_DIR: /tmp/harper-integration-test-logs
+          HARPER_INTEGRATION_TEST_CONCURRENCY: '1'
+        run: npm run pro:test:integration -- pro/integrationTests/cloneNode/cloneSnapshot.test.mjs
+
+      - name: Run the existing log answer suite
+        if: matrix.suite == 'log-answer'
+        env:
+          HARPER_INTEGRATION_TEST_LOG_DIR: /tmp/harper-integration-test-logs
+          HARPER_INTEGRATION_TEST_CONCURRENCY: '1'
+        run: npm run pro:test:integration -- pro/integrationTests/cloneNode/cloneLogAnswer.test.mjs
+
+      - name: Run the other existing clone suites
+        if: matrix.suite == 'other'
+        env:
+          HARPER_INTEGRATION_TEST_LOG_DIR: /tmp/harper-integration-test-logs
+          HARPER_INTEGRATION_TEST_CONCURRENCY: '1'
+        run: >-
+          npm run pro:test:integration --
+          pro/integrationTests/cloneNode/cloneNode.test.mjs
+          pro/integrationTests/cloneNode/cloneResume.test.mjs
+          pro/integrationTests/cloneNode/cloneSession.test.mjs
+          pro/integrationTests/cloneNode/cloneNonReplicatedTable.test.mjs
+          pro/integrationTests/cloneNode/cloneMixedVersion.test.mjs
 
       - name: Upload Harper server logs
         if: always()
