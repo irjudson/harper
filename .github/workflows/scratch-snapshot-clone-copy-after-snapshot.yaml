@@ -19,6 +19,10 @@ jobs:
         suite: [new]
         include:
           - threads: 0
+            suite: delete-probe
+          - threads: 0
+            suite: delete-probe
+          - threads: 0
             suite: snapshot
           - threads: 0
             suite: log-answer
@@ -50,6 +54,20 @@ jobs:
           HARPER_INTEGRATION_TEST_CONCURRENCY: '1'
           HARPER_CONFIG: ${{ format('{{"replication":{{"threads":{0}}}}}', matrix.threads) }}
         run: npm run pro:test:integration -- pro/integrationTests/cloneNode/cloneCopyAfterSnapshot.test.mjs
+
+      - name: Probe a delete on the leader between the snapshot and the join
+        if: matrix.suite == 'delete-probe'
+        env:
+          HARPER_INTEGRATION_TEST_LOG_DIR: /tmp/harper-integration-test-logs
+          HARPER_INTEGRATION_TEST_CONCURRENCY: '1'
+        run: npm run pro:test:integration -- pro/integrationTests/cloneNode/cloneCopyAfterSnapshotDeleteProbe.test.mjs
+
+      - name: Probe a delete on the leader between the snapshot and the join
+        if: matrix.suite == 'delete-probe'
+        env:
+          HARPER_INTEGRATION_TEST_LOG_DIR: /tmp/harper-integration-test-logs
+          HARPER_INTEGRATION_TEST_CONCURRENCY: '1'
+        run: npm run pro:test:integration -- pro/integrationTests/cloneNode/cloneCopyAfterSnapshotDeleteProbe.test.mjs
 
       - name: Run the existing snapshot clone suite
         if: matrix.suite == 'snapshot'
