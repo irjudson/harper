@@ -424,8 +424,7 @@ suite('analytics history across a stop (harper#5438)', (ctx: ContextWithHarper) 
 		const since = Math.floor(Date.now() / WINDOW) * WINDOW;
 		const windowStart = await tagInsideOneWindow('history-restart', 'at-restart');
 		const exited = once(ctx.harper.process, 'exit', { signal: AbortSignal.timeout(60_000) });
-		await sendOperation(ctx.harper, { operation: 'restart' });
-		await exited;
+		await Promise.all([exited, sendOperation(ctx.harper, { operation: 'restart' })]);
 		await startHarper(ctx, { config });
 		// a restart ends the workers without their last report, though an ordinary one may have carried the other tag
 		const rows = (await windowsOf('history-restart', since)).filter(({ path }) => path === 'reported');

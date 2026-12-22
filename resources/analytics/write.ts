@@ -1484,7 +1484,6 @@ export function waitingAnalytics(): { windows: number; rows: number; droppedRepo
 	return { windows: waitingWindows.windows, rows: waitingWindows.rows, droppedReports: waitingWindows.droppedReports };
 }
 
-// What a clock period gathers from the windows cycles take, until its period work.
 interface GatheredPeriod {
 	start: number;
 	end: number;

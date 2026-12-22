@@ -134,7 +134,7 @@ through `historyCycle`. Reads splice the two sources at one point:
   before the first rollup, in `maintain` and at exit): a flush makes the entry durable, then the marker is written and `syncWal()`ed, so a power
   loss cannot keep the marker and lose the entry. Whether it is sealed is read from the store at open only: a marker
   this process wrote is readable before it is synced. No rollup runs before that, or a coarser tier could hold
-  cycles below a cutover read back from tier 1. A read takes table rows below it and store entries from it on
+  cycles below a cutover read back from tier 0. A read takes table rows below it and store entries from it on
   (`plan` in `historyRead.ts`); the first cycle's rows are all at or past it. A cycle the store missed (a failed
   write, the setting off for a while) is a gap, logged when the write fails and never patched from the table.
 - **Timestamps place entries.** An entry is in a window, and in a bucket, by its key, as a table row is by its id; a

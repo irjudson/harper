@@ -314,6 +314,12 @@ async function* plan(
 	if (tableFrom < tableTo) yield { from: tableFrom, to: tableTo };
 }
 
+/** The time an entry of a tier covers: its bucket, or the whole aggregation period it holds where that is longer. */
+function entrySpan(store: HistoryStore, tierIndex: number): number {
+	const { period } = store.tiers[tierIndex];
+	return tierIndex > store.periodTier ? Math.max(period, store.tiers[store.periodTier].period) : period;
+}
+
 /**
  * The window's entries, each part from the finest usable tier that holds it, whatever the retention settings say: a
  * tier that has expired entries answers from its oldest one rounded up to the next coarser tier's period, so a coarser
@@ -332,7 +338,7 @@ async function* finestEntries(
 	for (let index = 0; index < coarsest && start < to; index++) {
 		const oldest = store.oldestKey(usable[index]);
 		if (oldest === undefined) continue;
-		const coarserPeriod = store.tiers[usable[index + 1]].period;
+		const coarserPeriod = entrySpan(store, usable[index + 1]);
 		// a tier that has expired nothing since the cutover holds every cycle of its oldest bucket
 		const from = oldest <= store.firstKey ? start : Math.max(start, Math.ceil(oldest / coarserPeriod) * coarserPeriod);
 		if (from >= to) continue;
@@ -358,11 +364,11 @@ async function* storeEntries(
 ): AsyncGenerator<Piece> {
 	const { store, metric } = context;
 	const tierIndex = context.usable[usableIndex];
-	const period = store.tiers[tierIndex].period;
+	const span = entrySpan(store, tierIndex);
 	const finer = usableIndex > 0;
 	let cursor = from;
 	for (const entry of store.entries(tierIndex, from, metric, context.folds, to)) {
-		const entryEnd = period ? entry.key + period : nextDouble(entry.key);
+		const entryEnd = span ? entry.key + span : nextDouble(entry.key);
 		if (finer && entry.key > cursor) yield* storeEntries(context, cursor, entry.key, usableIndex - 1, budget);
 		// a held entry is not handed on once the store has started closing during a delegation
 		if (store.closing) throw closingError();

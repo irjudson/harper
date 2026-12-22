@@ -31,7 +31,7 @@ const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
 const { EventLoopBudget } = require('#src/utility/eventLoopBudget');
 const { activateFeatures, resetFeatureActivationForTests } = require('#src/upgrade/featureActivation');
 const { chooseTier, readHistory } = require('#src/resources/analytics/historyRead');
-const { stateFromRow } = require('#src/resources/analytics/historyBlock');
+const { stateFromRow, REPORT_ROW, SUMMED } = require('#src/resources/analytics/historyBlock');
 const { HistoryStore, MAX_SERIES_PER_ENTRY } = require('#src/resources/analytics/historyStore');
 const { Histogram, RELATIVE_ERROR, binValues } = require('#src/resources/analytics/historyHistogram');
 const analytics = require('#src/resources/analytics/write');
@@ -1372,6 +1372,66 @@ describe('analytics history reads', function () {
 			bucketed.map((row) => row.bucketRows),
 			[4]
 		);
+	});
+
+	it('coalesces the rows a node condition keeps, not into one it leaves out', async () => {
+		const metric = 'history-node-coalesce';
+		const base = Math.floor(Date.now() / 1000) * 1000 - 20000;
+		await databases.system.hdb_analytics.put([base, nodeId + 1], { metric, path: 'a', count: 7, src: 'table' });
+		await cycle(base + 100, rows(metric, 'a', 1), { history: false });
+		await cycle(base + 200, rows(metric, 'a', 2), { history: false });
+		await cycle(base + 1000, rows(metric, 'a', 3));
+		const additionalConditions = [{ attribute: 'node', comparator: 'equals', value: server.hostname }];
+		const read = await collect(
+			get(metric, { startTime: base - 1, endTime: base + 2000, coalesceTime: true, additionalConditions })
+		);
+		// the aggregate period of this file is an hour, so each takes the first kept row's time
+		assert.deepStrictEqual(
+			read.map((row) => [row.id, row.count]),
+			[1, 2, 3].map((count) => [base + 100, count])
+		);
+	});
+
+	it('counts a period once in buckets shorter than it, when tier 2 is shorter too', async () => {
+		fs.mkdirSync(path.dirname(historyStorePath()), { recursive: true });
+		const directory = fs.mkdtempSync(path.join(path.dirname(historyStorePath()), 'long-period-'));
+		// as a one-hour period over the default 10-minute tier 2
+		const store = new HistoryStore(directory, [
+			{ name: 'finest', period: 100, retention: 3600000, finest: true },
+			{ name: 'tier-1', period: 1200, retention: 3600000 },
+			{ name: 'tier-2', period: 300, retention: 3600000 },
+		]);
+		try {
+			const metric = 'history-long-period';
+			const base = Math.floor((Date.now() - 60000) / 1200) * 1200;
+			for (let window = 0; window < 12; window++)
+				await store.writeCycle({
+					min: base + window * 100,
+					rows: [{ row: { metric, path: 'p', count: 1, total: 1, period: 100 }, flags: REPORT_ROW | SUMMED }],
+				});
+			await store.seal();
+			for (const tier of [0, 1]) assert.strictEqual(await store.rollup(tier, base + 1200), 1);
+			for (const conditions of [[], [{ attribute: 'count', comparator: 'greater_than', value: 0 }]]) {
+				const read = await collect(
+					readHistory(store, metric, {
+						startTime: base,
+						endTime: base + 1200,
+						bucketMs: 300,
+						conditions,
+						hostname: async () => server.hostname,
+						tableRead: async () => [],
+					})
+				);
+				assert.strictEqual(
+					read.reduce((sum, row) => sum + row.count * row.bucketRows, 0),
+					12,
+					JSON.stringify(conditions)
+				);
+			}
+		} finally {
+			await store.close();
+			fs.rmSync(directory, { recursive: true, force: true });
+		}
 	});
 
 	it('answers get_attributes, label conditions, the log filter and coalesce_time from the store as the table does', async () => {
