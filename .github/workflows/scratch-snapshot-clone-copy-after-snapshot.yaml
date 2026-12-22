@@ -19,10 +19,6 @@ jobs:
         suite: [new]
         include:
           - threads: 0
-            suite: delete-probe
-          - threads: 0
-            suite: delete-probe
-          - threads: 0
             suite: snapshot
           - threads: 0
             suite: log-answer

@@ -110,7 +110,7 @@ import {
 	readSnapshotJoin,
 	type SnapshotJoin,
 } from '../../resources/auditStore.ts';
-import { isValidFloor, originFloorsDurable, timestampAbove } from '../../resources/originClosedFloor.ts';
+import { isValidFloor, originFloorsDurable } from '../../resources/originClosedFloor.ts';
 import {
 	COPY_BOUND_KEY,
 	type CopyBoundChange,
@@ -220,6 +220,7 @@ import {
 	peerSupportsConfirmationMarkers,
 	peerSupportsOriginCursors,
 	peerSupportsOwnOriginRecovery,
+	peerSupportsBlobResend,
 	peerSupportsLogAnswer,
 	peerSupportsOriginFloors,
 	peerCertifiesCheckpointFloors,
@@ -941,11 +942,12 @@ export function logAnswerRefusal(state: {
 }
 
 /**
- * The mark a request to `sourceName` presents while this node's route to the source of its snapshot join still
- * stands on the join start: nothing has arrived on it, so what this node holds of the source is the snapshot, and
- * the source compares the base copy passes the snapshot holds with its own (`snapshotCopyGap`). A join stamped by a
- * build that kept no mark presents an empty one, which matches nothing, as does a stamp that cannot be read
- * (`joined` null): the route may stand on a join start, and only a copy is safe from there.
+ * The mark a request to `sourceName` presents while what this node holds of the source of its snapshot join is still
+ * the snapshot: its route to the source stands on the join start, with nothing received on it, and no base copy from
+ * the source has finished here (`copied`) or is being resumed. The source compares the base copy passes the snapshot
+ * holds with its own (`snapshotCopyGap`). A join stamped by a build that kept no mark presents an empty one, which
+ * matches nothing, as does a stamp that cannot be read (`joined` null): the route may stand on a join start, and only
+ * a copy is safe from there.
  */
 export function snapshotCopiesToPresent(
 	joined: SnapshotJoin | null | undefined,
@@ -953,13 +955,16 @@ export function snapshotCopiesToPresent(
 	sourceName: string,
 	sourceId: number | undefined,
 	row: { seqId?: number } | undefined,
-	copyCursor: unknown
+	copyCursor: unknown,
+	copied: () => boolean
 ): string | undefined {
-	if (copyCursor) return undefined;
-	if (joined === null) return typeof row?.seqId === 'number' ? '' : undefined;
-	if (joined?.node !== thisNodeName || joined.source !== sourceName || joined.sourceId !== sourceId) return undefined;
-	if (!isValidFloor(joined.floor) || row?.seqId !== positionBefore(joined.floor)) return undefined;
-	return typeof joined.sourceCopies === 'string' ? joined.sourceCopies : '';
+	if (copyCursor || joined === undefined || typeof row?.seqId !== 'number') return undefined;
+	if (joined !== null) {
+		if (joined.node !== thisNodeName || joined.source !== sourceName || joined.sourceId !== sourceId) return undefined;
+		if (!isValidFloor(joined.floor) || row.seqId !== positionBefore(joined.floor)) return undefined;
+	}
+	if (copied()) return undefined;
+	return typeof joined?.sourceCopies === 'string' ? joined.sourceCopies : '';
 }
 
 /**
@@ -985,26 +990,30 @@ export function snapshotCopyGap(
 }
 
 /**
- * The position a copy sent to repair a snapshot ends at: above the requester's start, which the copy holds too. A
- * copy ends at its anchor, this node's last entry, and the requester keeps the higher of that and what it stored. On
- * a node idle since before the snapshot that leaves the stored join start, and the requester would present its
- * snapshot's mark, and be copied to, on every reconnect.
+ * Resolves whether no base copy pass into this database is live, after waiting up to `timeoutMs` for that. A scan
+ * that fails says nothing either way, so it resolves false and the caller asks again.
  */
-export function snapshotRepairEnd(copyStartTime: number, requestedStart: number | undefined): number {
-	return requestedStart > 0 ? Math.max(copyStartTime, timestampAbove(requestedStart)) : copyStartTime;
-}
-
-/** Resolves whether no base copy pass into this database is live, after waiting up to `timeoutMs` for that. */
 export async function awaitNoLiveCopyPass(rootStore: any, timeoutMs: number, stop?: () => boolean): Promise<boolean> {
 	const deadline = performance.now() + timeoutMs;
 	// `stop` first: a closed subscription's database may be gone, and the scan would read a retired store
 	while (!stop?.()) {
-		if (!copyReservations(rootStore).some((reservation) => reservation.live)) return true;
-		if (performance.now() >= deadline) return false;
-		await delay(COPY_PASS_POLL_MS);
+		try {
+			if (!copyReservations(rootStore).some((reservation) => reservation.live)) return true;
+		} catch {
+			return false;
+		}
+		const remaining = deadline - performance.now();
+		if (remaining <= 0) return false;
+		await delay(Math.min(COPY_PASS_POLL_MS, remaining));
 	}
 	return false;
 }
+
+/**
+ * `[baseCopyComplete, peerId]`: a base copy from the peer finished in this database, which joined from a snapshot.
+ * From then on what this node holds of the peer is that copy, not the snapshot.
+ */
+const BASE_COPY_COMPLETE = Symbol.for('baseCopyComplete');
 
 const snapshotJoins = new WeakMap<object, SnapshotJoin | undefined>();
 /** A database's join stamp, which nothing rewrites once the database is open; null when it cannot be read. */
@@ -2001,6 +2010,107 @@ export function isReplicationConnectionClosedError(error: unknown): boolean {
 		error !== null &&
 		(error as { replicationConnectionClosed?: boolean }).replicationConnectionClosed === true
 	);
+}
+
+/** Settled record frames after a blob's final chunk before its unclaimed stream is released; one is margin. */
+export const ORPHANED_BLOB_RECORD_FRAMES = 2;
+const ORPHANED_BLOB_TOMBSTONE_MAX = 10_000;
+
+type ReclaimableBlobStream = { connectedToBlob?: boolean };
+
+/**
+ * Releases fully received blob streams whose record is no longer coming (harper-pro#659); why two settled
+ * record frames prove that is replication/DESIGN.md item 40. A released copy transfer is tombstoned so a
+ * record that still arrives for it fails transiently (the cursor holds and the reconnect re-streams).
+ */
+export function createOrphanedBlobReclaimer(maxTombstones: number = ORPHANED_BLOB_TOMBSTONE_MAX) {
+	let recordFramesProcessed = 0;
+	// A sender without BLOB_RESEND_CAPABILITY may replay a live blob's record without resending it.
+	let releaseFileKeys = false;
+	// insertion order is completion order, so the due entries are always at the front
+	const awaitingRecord = new Map<string, { stream: ReclaimableBlobStream; frames: number }>();
+	const reclaimed = new Map<string, number>();
+	return {
+		completedUnconnected(streamKey: string, stream: ReclaimableBlobStream): void {
+			if (!releaseFileKeys && streamKey.startsWith('file:')) return;
+			awaitingRecord.delete(streamKey);
+			awaitingRecord.set(streamKey, { stream, frames: recordFramesProcessed });
+		},
+		forget(streamKey: string): void {
+			awaitingRecord.delete(streamKey);
+		},
+		peerResendsBlobs(resends: boolean): void {
+			releaseFileKeys = resends;
+		},
+		recordFrameProcessed<S extends ReclaimableBlobStream>(
+			blobsInFlight: Map<string, S>,
+			onReclaim: (streamKey: string, stream: S) => void,
+			now?: number
+		): number {
+			// Frames that settle with nothing waiting cannot matter to an entry added later.
+			if (awaitingRecord.size === 0) return 0;
+			recordFramesProcessed++;
+			let count = 0;
+			for (const [streamKey, entry] of awaitingRecord) {
+				if (recordFramesProcessed - entry.frames < ORPHANED_BLOB_RECORD_FRAMES) break;
+				awaitingRecord.delete(streamKey);
+				const stream = blobsInFlight.get(streamKey);
+				if (stream !== entry.stream || stream.connectedToBlob) continue;
+				blobsInFlight.delete(streamKey);
+				// A `file:` key is reused whenever a later record sends the same file, so a tombstone on it
+				// would fail that valid delivery; a copy transfer id is never reused on a connection.
+				if (streamKey.startsWith('transfer:')) {
+					reclaimed.delete(streamKey);
+					reclaimed.set(streamKey, (now ??= Date.now()));
+					if (reclaimed.size > maxTombstones) reclaimed.delete(reclaimed.keys().next().value);
+				}
+				onReclaim(streamKey, stream);
+				count++;
+			}
+			return count;
+		},
+		wasReclaimed(streamKey: string): boolean {
+			return reclaimed.has(streamKey);
+		},
+		expireReclaimed(cutoff: number): void {
+			for (const [streamKey, reclaimedAt] of reclaimed) {
+				if (reclaimedAt > cutoff) break;
+				reclaimed.delete(streamKey);
+			}
+		},
+		get awaitingRecordCount(): number {
+			return awaitingRecord.size;
+		},
+		get reclaimedCount(): number {
+			return reclaimed.size;
+		},
+	};
+}
+
+/**
+ * Which blobs a connection is already sending, so a second record referencing the same blob does not
+ * send it twice. A claim belongs to the subscription that made it: a superseding subscription drops the
+ * old one's unflushed frame and replays its records, so the old claim must not stop the replay from
+ * resending (`sendBlobs` still waits for the old send of that file to finish before starting), and the
+ * old send's release must not drop the replay's claim.
+ */
+export function createBlobSendClaims() {
+	const claims = new Map<unknown, number>();
+	let generation = 0;
+	return {
+		/** The claim's generation, for `release`; undefined when this subscription already sends the blob. */
+		claim(key: unknown): number | undefined {
+			if (claims.get(key) === generation) return undefined;
+			claims.set(key, generation);
+			return generation;
+		},
+		release(key: unknown, claimedIn: number): void {
+			if (claims.get(key) === claimedIn) claims.delete(key);
+		},
+		superseded(): void {
+			generation++;
+		},
+	};
 }
 
 /** Keeps separate copy transfers of a reused file id from sharing receive state. */
@@ -5676,9 +5786,9 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	configuredNodeName?: string;
 	// The subscription half of this connection's key; differs from `url` only for a proxied failover subscription.
 	subscriptionUrl?: string;
-	// The main thread's assignment this connection serves, set from the subscribe-to-node that placed it; a
-	// primary subscription's reports carry it so a retired owner's late report cannot speak for its
-	// replacement. A proxied failover subscription has none — those reports are not owner-fenced.
+	// The main thread's assignment this connection serves, set from the subscribe-to-node that placed it. Its
+	// reports carry it, with subscriptionUrl, so a retired owner's late report cannot speak for its replacement:
+	// a primary is fenced by its entry's assignment, a proxied failover subscription by its own.
 	assignment?: number;
 	// Shared-memory connection-health buffer for this outbound (db, peer) link, stashed by replicateOverWS
 	// once resolved so close()/forceReconnect() can record DOWN/error without re-resolving auditStore (W1).
@@ -6167,12 +6277,20 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			name?: string;
 			database: string;
 			url: string;
+			subscriptionUrl?: string;
 			finished: boolean;
 			closeCode?: number;
 			closeReason?: string;
 			rejected?: boolean;
 			assignment?: number;
-		} = { name: this.nodeName, database: this.databaseName, url: this.url, finished, assignment: this.assignment };
+		} = {
+			name: this.nodeName,
+			database: this.databaseName,
+			url: this.url,
+			subscriptionUrl: this.subscriptionUrl,
+			finished,
+			assignment: this.assignment,
+		};
 		if (closeCode !== undefined) report.closeCode = closeCode;
 		if (closeReason) report.closeReason = closeReason;
 		if (rejectionWait) report.rejected = true;
@@ -6984,6 +7102,18 @@ export function replicateOverWS(
 				});
 				return;
 			}
+			const joinedStore = auditStore ?? getDatabaseStores().auditStore;
+			if (copyFromNodeId !== undefined && joinedStore && snapshotJoinOf(joinedStore) !== undefined) {
+				try {
+					// written ahead of the cursor's removal: if only the removal survived a crash, this node would present
+					// its snapshot once more and be copied to again
+					getDatabaseStores().dbisDB?.put([BASE_COPY_COMPLETE, copyFromNodeId], { copyStartTime: copyModeStartTime });
+				} catch (error) {
+					logger.warn?.(connectionId, 'failed to persist base copy completion', databaseName, error);
+					close(1011, 'Failed to persist base copy completion');
+					return;
+				}
+			}
 			const cloneAttempt = process.env.HARPER_CLONE_ATTEMPT;
 			if (cloneAttempt && copyFromNodeId !== undefined) {
 				try {
@@ -7585,6 +7715,9 @@ export function replicateOverWS(
 	// Retired by the blob's own final chunk, by a record that does apply the same transfer, or by
 	// the connection closing.
 	const skippedBlobIds = new Map<any, number>();
+	const orphanedBlobs = createOrphanedBlobReclaimer();
+	let frameCarriedRecords = false;
+	const orphanedBlobWarnThrottle = createThrottleState();
 	const outstandingBlobsToFinish: Promise<void>[] = [];
 	let outstandingBlobsBeingSent = 0;
 	const blobSentCallbacks: Array<(v?: any) => void> = [];
@@ -9169,6 +9302,7 @@ export function replicateOverWS(
 		}
 		if (stream.writableEnded) {
 			blobsInFlight.delete(streamKey);
+			orphanedBlobs.forget(streamKey);
 			unregisterBlobReceiveInFlight(stream.fileId, auditStore?.rootStore);
 			return;
 		}
@@ -9187,6 +9321,23 @@ export function replicateOverWS(
 		tableDecoder.dropEpoch = epoch;
 		tableDecoder.table = tables[tableDecoder.name];
 		return (tableDecoder.refused = isDroppedPeerGeneration(databaseName, tableDecoder.name, tableDecoder.createdTime));
+	}
+
+	function reclaimOrphanedBlobs() {
+		let bytes = 0;
+		const reclaimed = orphanedBlobs.recordFrameProcessed(blobsInFlight, (streamKey, stream) => {
+			bytes += (stream.readableLength ?? 0) + (stream.writableLength ?? 0);
+			logger.debug?.(connectionId, 'Reclaiming orphaned blob stream', streamKey, 'from', remoteNodeName);
+			unregisterBlobReceiveInFlight(stream.fileId, auditStore?.rootStore);
+			stream.destroy(new Error(`Blob ${stream.fileId} from ${remoteNodeName} was never claimed by a record`));
+		});
+		if (reclaimed > 0)
+			warnThrottled(orphanedBlobWarnThrottle, 'Released received blobs no replicated record claimed', {
+				database: databaseName,
+				node: remoteNodeName,
+				streams: reclaimed,
+				bytes,
+			});
 	}
 
 	// Blobs are announced ahead of their record, so a skipped record's are already buffered; without this they
@@ -9231,6 +9382,11 @@ export function replicateOverWS(
 					// pause-stall watchdog reads a draining queue as a dead leg (#466).
 					consumerProgress++;
 					if (receiveQueue.settle(queuedBytes)) removePauseReason();
+					if (frameCarriedRecords) {
+						frameCarriedRecords = false;
+						// After close, the close sweep owns what is left in blobsInFlight and has released its markers.
+						if (orphanedBlobs.awaitingRecordCount > 0 && !connectionSuperseded()) reclaimOrphanedBlobs();
+					}
 				} catch (error) {
 					// Nothing handles the tail of `messageProcessing`, so a throw here would surface as an
 					// unhandled rejection with the pause refcount half-updated.
@@ -9387,6 +9543,7 @@ export function replicateOverWS(
 							peerAcceptedBlobCodecs = parseAcceptedBlobCodecs(message[4]);
 							subscriptionSetupTimeoutMs = setupCapability.timeoutMs;
 							peerCapabilitiesLearned = true;
+							orphanedBlobs.peerResendsBlobs(peerSupportsBlobResend(peerCapabilities));
 							// The slot must stay replaceable — this object outlives the socket and is re-mirrored
 							// on every handshake.
 							if (options.connection) options.connection.peerCapabilities = peerCapabilities;
@@ -10221,6 +10378,15 @@ export function replicateOverWS(
 							}
 							break;
 						}
+						if (stream?.writableEnded && !stream.destroyed && !stream.connectedToBlob) {
+							// A completed transfer gets no more chunks, so this one is the same file sent again (a
+							// superseding subscription's replay): take it in place of the unclaimed copy.
+							blobsInFlight.delete(streamKey);
+							orphanedBlobs.forget(streamKey);
+							unregisterBlobReceiveInFlight(stream.fileId, auditStore?.rootStore);
+							stream.destroy();
+							stream = undefined;
+						}
 						if (!stream) {
 							stream = createBlobReceiveStream(blobTimeout);
 							stream.fileId = fileId;
@@ -10296,8 +10462,13 @@ export function replicateOverWS(
 									// than recreating a reader-less stream. Now that the blob is complete it will
 									// never connect to a record — forget it instead of writing to a dead stream.
 									blobsInFlight.delete(streamKey);
+									orphanedBlobs.forget(streamKey);
 									unregisterBlobReceiveInFlight(stream.fileId, auditStore?.rootStore);
-								} else stream.end(blobBody);
+								} else {
+									stream.end(blobBody);
+									if (!stream.connectedToBlob && !stream.destroyed)
+										orphanedBlobs.completedUnconnected(streamKey, stream);
+								}
 								if (stream.connectedToBlob) blobsInFlight.delete(streamKey);
 							} else if (stream.destroyed || stream.writableEnded) {
 								// The stream was already torn down before this mid-blob chunk arrived —
@@ -10330,8 +10501,10 @@ export function replicateOverWS(
 									// stranding it forever (the same wedge class as the destroyed/ended guard above,
 									// but for a not-yet-connected stream — the base-copy receive deadlock). Let the
 									// chunk buffer instead; saveBlob attaches and drains it once the record arrives.
-									// Exposure is bounded by the sender's in-flight blob cap
-									// (MAX_OUTSTANDING_BLOBS_BEING_SENT) and the blobsTimer reclaims a truly orphaned stream.
+									// The sender's in-flight cap does NOT bound this (a blob leaves it once sent, not
+									// once attached); what does is that its record arrives within the next record frame,
+									// so createOrphanedBlobReclaimer releases a completed stream whose record never came
+									// (harper-pro#659), and the blobsTimer sweep one that never completes.
 								} else {
 									addPauseReason();
 									const release = () => {
@@ -10828,6 +11001,8 @@ export function replicateOverWS(
 							logger.debug?.(connectionId, 'stopping previous subscription', databaseName);
 							auditSubscription.emit('close');
 						}
+						// a send this connection started earlier may still hold its claim even with no subscription open
+						if (peerSupportsBlobResend(peerCapabilities)) blobsBeingSent.superseded();
 						activeNodeSubscriptions = nodeSubscriptions;
 						updateSendingSubscription = undefined;
 						if (nodeSubscriptions.length === 0)
@@ -11852,8 +12027,6 @@ export function replicateOverWS(
 									logger.debug?.(connectionId, 'certified origin floors to', remoteNodeName, rising);
 								};
 								let isFirst = true;
-								// the requester's start, when this pass copies because its snapshot predates a base copy
-								let snapshotRepairStart: number | undefined;
 								// The generation pending when the scan that first saw a torn-tail stop began. Only a commit
 								// after it can need delivery past the tear.
 								let sendLogStopGeneration: Promise<unknown> | undefined;
@@ -12014,7 +12187,6 @@ export function replicateOverWS(
 															return;
 														}
 														logger.warn?.(`${asked}; forcing a bounded base-copy resync.`);
-														snapshotRepairStart = ownSubscription.startTime;
 														currentSequenceId = 0;
 													} else if (shouldWarnUnvouchedReplay(databaseName, remoteNodeName, snapshotGap))
 														logger.warn?.(
@@ -12574,7 +12746,7 @@ export function replicateOverWS(
 													logger.warn?.(
 														`Copied ${databaseName} to ${remoteNodeName} without ${withheldRecordCount} record(s) that peer originated (harper-pro#737)`
 													);
-												currentSequenceId = snapshotRepairEnd(copyStartTime, snapshotRepairStart);
+												currentSequenceId = copyStartTime;
 												if (!currentTransaction.txnLogKey) {
 													// no records pending (none sent, or the last batch landed on a checkpoint flush):
 													// force a txn so the end_txn below still carries the sequence update
@@ -13203,6 +13375,7 @@ export function replicateOverWS(
 					break;
 				}
 				const start = decoder.position;
+				frameCarriedRecords = true;
 				const auditRecord = readAuditEntry(body, start, start + eventLength);
 				if (!isValidRecordVersion(auditRecord.version)) {
 					recordAction(true, DECODE_HOLD_METRIC, databaseName + '.record-version');
@@ -14044,6 +14217,7 @@ export function replicateOverWS(
 					database: databaseName,
 					url: options.url,
 					latency,
+					subscriptionUrl: options.connection?.subscriptionUrl,
 					assignment: options.connection?.assignment,
 					...metadata,
 				});
@@ -14094,6 +14268,7 @@ export function replicateOverWS(
 			// connectedToNode assigns latency unconditionally, so omitting it here would blank the
 			// cluster_status latency for this link until the next pong.
 			latency: options.connection.latency,
+			subscriptionUrl: options.connection.subscriptionUrl,
 			assignment: options.connection.assignment,
 			...metadata,
 		});
@@ -14236,7 +14411,7 @@ export function replicateOverWS(
 	// Track the blobs being sent, so we can wait for them to finish before sending the next blob.
 	// The same blobs can't be sent concurrently of the packets will get mixed up. The receiving
 	// end should handle aggregated the results of the same blob for separate record requests.
-	const blobsBeingSent = new Set();
+	const blobsBeingSent = createBlobSendClaims();
 	// Copy frames use a per-record transfer id so a skipped record cannot suppress an applied record
 	// with the same file id. Keep those transfers serialized by file id: a mixed-version receiver only
 	// knows the file id and would otherwise merge concurrent streams into one corrupt blob.
@@ -14270,10 +14445,6 @@ export function replicateOverWS(
 		const id = getFileId(blob);
 		const transferId = (blob as Blob & { replicationTransferId?: number }).replicationTransferId;
 		const blobSendKey = transferId ?? id;
-		if (blobsBeingSent.has(blobSendKey)) {
-			logger.debug?.('Blob already being sent', id);
-			return;
-		}
 		if (wsClosed) {
 			warnBlobSendDeclined(id, 'connection closed');
 			return;
@@ -14284,7 +14455,11 @@ export function replicateOverWS(
 			warnBlobSendDeclined(id, 'worker draining for shutdown');
 			return;
 		}
-		blobsBeingSent.add(blobSendKey);
+		const sendClaim = blobsBeingSent.claim(blobSendKey);
+		if (sendClaim === undefined) {
+			logger.debug?.('Blob already being sent', id);
+			return;
+		}
 		// Retain the file for as long as this send needs it. The blob was resolved from the record
 		// being replicated, but the file is not opened until `blob.stream()` below — and between here
 		// and there this send can park on the outstanding-sends cap for an unbounded time. A write
@@ -14319,7 +14494,7 @@ export function replicateOverWS(
 					// recovery the wsClosed early-returns below rely on.
 					storedBody.close();
 					releaseBlobHold?.();
-					blobsBeingSent.delete(blobSendKey);
+					blobsBeingSent.release(blobSendKey, sendClaim);
 					logger.debug?.(
 						`Blob ${id} codec announcement send failed; releasing and deferring to reconnect`,
 						announceError
@@ -14356,7 +14531,7 @@ export function replicateOverWS(
 			await new Promise((resolve) => blobSentCallbacks.push(resolve));
 			if (wsClosed) {
 				clearTimeout(parkWarnTimer);
-				blobsBeingSent.delete(blobSendKey);
+				blobsBeingSent.release(blobSendKey, sendClaim);
 				storedBody?.close();
 				releaseBlobHold?.();
 				return;
@@ -14367,7 +14542,7 @@ export function replicateOverWS(
 				// pre-queue check above).
 				clearTimeout(parkWarnTimer);
 				warnBlobSendDeclined(id, 'worker draining for shutdown (while parked on the outstanding-sends cap)');
-				blobsBeingSent.delete(blobSendKey);
+				blobsBeingSent.release(blobSendKey, sendClaim);
 				storedBody?.close();
 				releaseBlobHold?.();
 				return;
@@ -14388,8 +14563,9 @@ export function replicateOverWS(
 				if (callbacks) callbacks.push(resolve);
 				else blobFileSentCallbacks.set(id, [resolve]);
 			});
-			if (wsClosed) {
-				blobsBeingSent.delete(blobSendKey);
+			if (wsClosed || isDrainingBlobSends()) {
+				if (!wsClosed) warnBlobSendDeclined(id, 'worker draining for shutdown (while waiting for the same file id)');
+				blobsBeingSent.release(blobSendKey, sendClaim);
 				storedBody?.close();
 				releaseBlobHold?.();
 				return;
@@ -14584,7 +14760,7 @@ export function replicateOverWS(
 			}
 		} finally {
 			if (drainToken) endBlobSend(drainToken);
-			blobsBeingSent.delete(blobSendKey);
+			blobsBeingSent.release(blobSendKey, sendClaim);
 			storedBody?.close();
 			releaseBlobHold?.();
 			if (fileSendClaimed) {
@@ -14624,12 +14800,17 @@ export function replicateOverWS(
 		skippedBlobIds.delete(streamKey);
 		let stream = blobsInFlight.get(streamKey);
 		logger.debug?.('Received transaction with blob', blobId, 'has stream', !!stream, 'ended', !!stream?.writableEnded);
+		let reclaimedBeforeRecord = false;
 		if (stream) {
+			orphanedBlobs.forget(streamKey);
 			if (stream.writableEnded) blobsInFlight.delete(streamKey);
 		} else {
+			// No chunk of a released transfer comes again, so its late record's stream stays out of
+			// blobsInFlight; the tombstone stays to fail any other record of that transfer the same way.
+			reclaimedBeforeRecord = orphanedBlobs.wasReclaimed(streamKey);
 			stream = createBlobReceiveStream(blobTimeout);
 			stream.fileId = blobId;
-			blobsInFlight.set(streamKey, stream);
+			if (!reclaimedBeforeRecord) blobsInFlight.set(streamKey, stream);
 			registerBlobReceiveInFlight(blobId, auditStore?.rootStore);
 		}
 		stream.connectedToBlob = true;
@@ -14645,55 +14826,70 @@ export function replicateOverWS(
 		// saving fresh would let the tie-skipped record keep its damaged reference while the cursor advances.
 		let localBlob: any;
 		let finished: Promise<void> | undefined;
-		if (repairTarget && !stream.blob) {
-			const sizesMatch =
-				repairTarget.size === undefined || remoteBlob.size === undefined || repairTarget.size === remoteBlob.size;
-			if (sizesMatch) {
-				// Bound the inflater by the LOCAL repair descriptor, not the peer-announced expectedSize:
-				// sizesMatch above already proves repairTarget.size and remoteBlob.size agree whenever both
-				// are known, so this is the same value without a wire-controlled path to it. This bound must
-				// be fixed now, before any bytes reach the inflater.
-				const repairSize = repairTarget.size ?? remoteBlob.size;
-				const repairSource = stream.codec ? createRepairInflater(stream, repairSize) : stream;
-				// The verification callback below runs lazily at stream-finish (core/resources/blob.ts), by
-				// which point a record-before-chunks race (record frame processed before this transfer's own
-				// chunks) may have since populated stream.expectedSize from a later chunk. Re-read it live
-				// here rather than freezing it alongside repairSize above, or that race permanently wedges
-				// every retry of a repair whose local descriptor never carries a size (harper-pro#699).
+		try {
+			if (repairTarget && !stream.blob) {
+				const sizesMatch =
+					repairTarget.size === undefined || remoteBlob.size === undefined || repairTarget.size === remoteBlob.size;
+				if (sizesMatch) {
+					// Bound the inflater by the LOCAL repair descriptor, not the peer-announced expectedSize:
+					// sizesMatch above already proves repairTarget.size and remoteBlob.size agree whenever both
+					// are known, so this is the same value without a wire-controlled path to it. This bound must
+					// be fixed now, before any bytes reach the inflater.
+					const repairSize = repairTarget.size ?? remoteBlob.size;
+					const repairSource = stream.codec ? createRepairInflater(stream, repairSize) : stream;
+					// The verification callback below runs lazily at stream-finish (core/resources/blob.ts), by
+					// which point a record-before-chunks race (record frame processed before this transfer's own
+					// chunks) may have since populated stream.expectedSize from a later chunk. Re-read it live
+					// here rather than freezing it alongside repairSize above, or that race permanently wedges
+					// every retry of a repair whose local descriptor never carries a size (harper-pro#699).
+					finished = decodeFromDatabase(
+						() => repairBlobFile(repairTarget, repairSource, () => repairSize ?? stream.expectedSize),
+						tableSubscriptionToReplicator.auditStore?.rootStore
+					);
+				}
+				if (!finished) {
+					const reason = sizesMatch ? 'repair-start-declined' : 'repair-size-mismatch';
+					repairDeclines[reason] = (repairDeclines[reason] ?? 0) + 1;
+					const error = new Error(`Blob repair deferred for damaged file ${getFileId(repairTarget)} (${reason})`);
+					stream.destroy(error);
+					finished = Promise.reject(error);
+				}
+				localBlob = repairTarget;
+				inPlaceRepairedBlobs.add(repairTarget);
+			}
+			if (!localBlob) {
+				// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
+				localBlob =
+					stream.blob ??
+					(stream.codec
+						? createBlobFromStoredBody(stream, {
+								type: (remoteBlob as { type?: string }).type,
+								size: (remoteBlob as { size?: number }).size,
+								codec: stream.codec,
+							})
+						: createBlob(stream, remoteBlob));
+				// start the save immediately. TODO: If we could add support for blobs to directly pass on a stream to the consumer
+				// we would skip this
 				finished = decodeFromDatabase(
-					() => repairBlobFile(repairTarget, repairSource, () => repairSize ?? stream.expectedSize),
+					() => saveBlob(localBlob).saving,
 					tableSubscriptionToReplicator.auditStore?.rootStore
 				);
 			}
-			if (!finished) {
-				const reason = sizesMatch ? 'repair-start-declined' : 'repair-size-mismatch';
-				repairDeclines[reason] = (repairDeclines[reason] ?? 0) + 1;
-				const error = new Error(`Blob repair deferred for damaged file ${getFileId(repairTarget)} (${reason})`);
-				stream.destroy(error);
-				finished = Promise.reject(error);
-			}
-			localBlob = repairTarget;
-			inPlaceRepairedBlobs.add(repairTarget);
-		}
-		if (!localBlob) {
-			// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
-			localBlob =
-				stream.blob ??
-				(stream.codec
-					? createBlobFromStoredBody(stream, {
-							type: (remoteBlob as { type?: string }).type,
-							size: (remoteBlob as { size?: number }).size,
-							codec: stream.codec,
-						})
-					: createBlob(stream, remoteBlob));
-			// start the save immediately. TODO: If we could add support for blobs to directly pass on a stream to the consumer
-			// we would skip this
-			finished = decodeFromDatabase(
-				() => saveBlob(localBlob).saving,
-				tableSubscriptionToReplicator.auditStore?.rootStore
-			);
+		} catch (error) {
+			// Outside blobsInFlight, no sweep or close would release the marker a failed setup leaves.
+			if (reclaimedBeforeRecord) unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
+			throw error;
 		}
 		stream.blob = localBlob; // record the blob so we can reuse it if another request uses the same blob
+		if (reclaimedBeforeRecord && !stream.destroyed) {
+			// Its bytes were released as orphaned and will not be sent again on this connection. A plain error
+			// is transient to the save's .catch: it holds the resume cursor and the reconnect re-streams the blob.
+			logger.warn?.(
+				connectionId,
+				`Record ${id} arrived for blob ${blobId} after its bytes were released as unclaimed; re-requesting it on reconnect`
+			);
+			stream.destroy(new Error(`Blob ${blobId} from ${remoteNodeName} was released before its record arrived`));
+		}
 		if (finished && !stream.writableEnded && !stream.destroyed) {
 			// The close handler may have swept blobsInFlight before this already-queued record handler
 			// creates and attaches its stream. Without this post-attach ownership check, the orphaned
@@ -15150,14 +15346,15 @@ export function replicateOverWS(
 				loadPersistedCopyBounds(copyCursor);
 				mergeCopyBoundRecordInto(copiedVersionByOrigin, copyCursor?.maxCopiedVersionByOrigin);
 				const snapshotCopies =
-					connectedNode === node && typeof sequenceEntry?.seqId === 'number' && auditStore
+					connectedNode === node && auditStore
 						? snapshotCopiesToPresent(
 								snapshotJoinOf(auditStore),
 								getThisNodeName(),
 								node.name,
 								nodeId,
 								sequenceEntry,
-								copyCursor
+								copyCursor,
+								() => dbisDB?.getSync([BASE_COPY_COMPLETE, nodeId]) !== undefined
 							)
 						: undefined;
 				const cloneAttempt = process.env.HARPER_CLONE_ATTEMPT;
@@ -16070,6 +16267,7 @@ export function replicateOverWS(
 						`Timeout waiting for blob stream to finish ${blobId} for record ${stream.recordId ?? 'unknown'} from ${remoteNodeName}`
 					);
 					blobsInFlight.delete(blobId);
+					orphanedBlobs.forget(blobId);
 					unregisterBlobReceiveInFlight(stream.fileId ?? blobId, auditStore?.rootStore);
 					stream.destroy(new Error(`Timeout waiting for blob stream in replication from ${remoteNodeName}`));
 				}
@@ -16077,6 +16275,7 @@ export function replicateOverWS(
 			for (const [streamKey, skippedAt] of skippedBlobIds) {
 				if (skippedAt + blobTimeout <= now) skippedBlobIds.delete(streamKey);
 			}
+			orphanedBlobs.expireReclaimed(now - blobTimeout);
 			// Sweep more often than the idle threshold: with the interval coupled to blobTimeout (900s
 			// default), an orphaned stream could hold its buffered chunks for up to 2x blobTimeout.
 		},
