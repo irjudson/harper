@@ -13,6 +13,7 @@ const { AUDIT_STORE_NAME } = require('#src/utility/lmdb/terms');
 const { createBlob, getBlobPathsForDatabaseName } = require('#src/resources/blob');
 const { get: envGet } = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
+const { closeHistoryStore, resetHistoryForTests } = require('#src/resources/analytics/history');
 
 /**
  * Regressions for harper#2048 — `copy-db`/`compactOnStart` produced a silently degraded copy and
@@ -72,6 +73,8 @@ describe('copy-db integrity (harper#2048)', () => {
 		// fixture's blob files land in the shared unit-test root and this suite depends on run order
 		base_path_before = env_mgr.getHdbBasePath();
 		audit_retention_before = audit_store.auditRetention;
+		// the analytics history store opens lazily under the storage path, which this file moves and removes
+		await closeHistoryStore();
 		await fs.remove(storage_path);
 		env_mgr.setProperty('storage_path', storage_path);
 		env_mgr.setProperty('rootPath', storage_path);
@@ -144,6 +147,7 @@ describe('copy-db integrity (harper#2048)', () => {
 		env_mgr.setProperty('rootPath', root_path_before);
 		env_mgr.setHdbBasePath(base_path_before);
 		resetDatabases();
+		resetHistoryForTests();
 	});
 
 	/**

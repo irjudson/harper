@@ -9,6 +9,7 @@ const config_utils = require('#src/config/configUtils');
 const copyDB = require('#src/bin/copyDb');
 const { get: envGet } = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
+const { closeHistoryStore, resetHistoryForTests } = require('#src/resources/analytics/history');
 
 describe('Test database copy and compact', () => {
 	const sandbox = sinon.createSandbox();
@@ -24,6 +25,8 @@ describe('Test database copy and compact', () => {
 	// alone (unset under mocha) skipped this whole suite in every run.
 	if ((process.env.HARPER_STORAGE_ENGINE || envGet(CONFIG_PARAMS.STORAGE_ENGINE)) !== 'lmdb') return;
 	before(async function () {
+		// the analytics history store opens lazily under the storage path, which this file moves and removes
+		await closeHistoryStore();
 		console_error_spy = sandbox.spy(console, 'error');
 		sandbox.spy(console, 'log');
 		update_config_stub = sandbox.stub(config_utils, 'updateConfigValue');
@@ -102,6 +105,7 @@ describe('Test database copy and compact', () => {
 			env_mgr.setProperty(CONFIG_PARAMS.STORAGE_COMPACTONSTART, previous_config.compact);
 			env_mgr.setProperty(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP, previous_config.keepBackup);
 			resetDatabases();
+			resetHistoryForTests();
 		}
 	});
 
